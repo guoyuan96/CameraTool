@@ -53,3 +53,5 @@
 
 ## 更新日志
 - 2026-12-20 19:53 定位真根因：系统已无线宣告连续互通相机，但设备名是「"hpp"的相机」，classify 正则匹配不到 iphone 字样归成 usb；修复 classify 增加「的相机」后缀识别，实测 8 组设备名归类正确。
+
+- 2026-12-20 权限已授权仍报未识别到 iPhone（死锁修复）：诊断面板四项全绿（蓝牙/配对/宣告/授权），但 pollApple 仍报「未识别到 iPhone」，且 appleOthersText 说「系统当前没有识别到任何摄像头」。根因：Chromium 对 Continuity Camera 的已知行为——渲染进程没成功 getUserMedia 前，enumerateDevices() 不暴露连续互通相机（返回空），而 pollApple 的探测分支条件 `permissionState !== 'granted'` 在已授权时被跳过，形成死锁：权限 granted → 不探测 → enumerateDevices 空 → 永远报未识别。修复：pollApple 增加「已授权但枚举为空 → 主动 getUserMedia({video:true}) 唤醒连续互通相机，再重新枚举」分支（appleWakeTried 防重复），拉到 iPhone 直接 adoptStream 预览，拉到别的摄像头停掉后重新枚举找 iPhone。vite build 通过。

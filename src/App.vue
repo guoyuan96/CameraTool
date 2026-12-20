@@ -46,6 +46,7 @@ const appleAutoOpen = ref(false)
 let appleWatchTimer = null
 let applePolling = false
 const appleProbedIds = new Set()     // 无权限时已逐台核对过真实名字的设备，避免每秒重复打开错来源摄像头
+let appleWakeTried = false           // 已授权但枚举为空时，是否已试过 getUserMedia 唤醒连续互通相机（避免每秒重复拉流）
 // Apple 来源连接诊断：蓝牙/连续互通宣告状态，帮用户判断「连没连上」
 const diag = ref(null)               // { bluetooth, blePeer, wifi, camera, hint }
 const diagLoading = ref(false)
@@ -322,6 +323,29 @@ async function pollApple() {
       devices.value = again.list; rawCount.value = again.raw; syncSelection()
       if (again.list.some(d => d.type === 'apple' && d.hasLabel)) { applePolling = false; return pollApple() }
     }
+    // 关键修复：系统已宣告连续互通相机、权限也已 granted，但 enumerateDevices() 仍返回空
+    // （Chromium 对 Continuity Camera 的已知行为：没成功 getUserMedia 前不暴露该设备）。
+    // 这时主动用无约束 getUserMedia 拉一次流「唤醒」连续互通相机，再重新枚举，避免死锁。
+    if (!list.length && appleAutoOpen.value && permissionState.value === 'granted' && !running.value && !appleWakeTried) {
+      appleWakeTried = true
+      let wake = null
+      try { wake = await navigator.mediaDevices.getUserMedia({ audio: false, video: true }) }
+      catch (e) { appleWakeTried = false; reportMediaError(e, '请求摄像头权限'); return }
+      const track = wake.getVideoTracks()[0]
+      const realLabel = track?.label || ''
+      const realType = classify(realLabel)
+      if (realType === 'apple') {
+        appleRecognized.value = true
+        await adoptStream(wake, { deviceId: track.getSettings?.().deviceId || '', label: realLabel, type: realType })
+        return
+      }
+      // 拉到的不是 iPhone（是别的默认摄像头）：停掉，再重新枚举看有没有 iPhone 暴露出来
+      wake.getTracks().forEach(t => t.stop())
+      const again = await enumerateOnly()
+      devices.value = again.list; rawCount.value = again.raw; syncSelection()
+      if (again.list.some(d => d.type === 'apple' && d.hasLabel)) { applePolling = false; return pollApple() }
+      appleWakeTried = false // 允许下次再试
+    }
     if (running.value && currentDeviceId && !list.some(d => d.deviceId === currentDeviceId)) {
       stopStream()
       status.value = 'iPhone 互联摄像头已断开。'
@@ -349,6 +373,7 @@ function stopAppleWatch() {
   if (appleWatchTimer) { clearInterval(appleWatchTimer); appleWatchTimer = null }
   appleWatching.value = false
   appleAutoOpen.value = false
+  appleWakeTried = false
 }
 
 // Apple 来源连接诊断：读系统蓝牙/连续互通宣告状态，绿/红/黄点实时反馈「连没连上」
