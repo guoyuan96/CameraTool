@@ -93,3 +93,8 @@
   3. 模板 Apple 来源下加「连接回执」卡片：nativeConnected 有值时绿底显示「✅ iPhone 已连接成功 + 设备名/型号/唯一标识」，无值时灰底显示「等待 iPhone 连接… + 横放锁屏后置朝上靠近 Mac」提示。
   4. 加「手动选择摄像头」下拉框：列出 native 枚举到的全部设备（连续互通标 📱[连续互通]、普通摄像头标 📷，带 modelID），选中后 selectNativeDevice 分流——连续互通走 startNative（原生 AVFoundation 取帧），普通摄像头回到 WebRTC openDevice。
 - 验证：vite build 通过（10 modules）。未验证：真机下拉框切换海康 USB ↔ iPhone 的画面是否正常、回执卡片在断开后是否及时变灰。
+
+## 2026-12-21 连接回执状态错误 + 手动选相机被抢回（修复）
+- 问题1（连接状态检测错误）：用户点「停止」或手机点「暂停/断开」后，App 仍显示「iPhone 已连接成功」不变。根因：nativeConnected 只看 isContinuity（设备存在）不看 isConnected（在线状态），且点停止后 pollApple 每秒仍在跑又写回已连接。修复：nativeConnected 改为基于 ndev.isConnected 判断（断开→null→界面变灰）；stopStream(manual) 清 nativeConnected+manualNativeId；onNativeExit 清回执；onCategoryChange 清回执+手动模式。
+- 问题2（手动选海康只显示一秒又跳回 iPhone）：用户手动选海康 USB 后，pollApple 每秒跑发现 Apple 来源下无 apple 目标就走 native 分支 find(isContinuity) 找到 iPhone 又 startNative 抢回。根因：手动选择与 appleAutoOpen 自动打开冲突。修复：新增 manualNativeId 手动模式标志，selectNativeDevice 选中即设 manualNativeId；pollApple 里 manualNativeId 非空时跳过自动抢开，只更新回执/状态。
+- 问题3（前置摄像头切换）：实测确认 macOS 上连续互通相机 position 恒为 unspecified(0)、constituentDevices/isVirtualDevice 在 macOS 编译不可用（unavailable in macOS）、8 个 format 全为后置（最高 1920x1440）无任何前置 format/朝向标识。结论：苹果未向第三方开放 macOS 连续互通相机的前置切换 API（FaceTime 切前置用苹果私有 API），非代码 bug、无法程序化实现。

@@ -113,6 +113,7 @@ let nativeFrameCount = 0
 const nativeDevices = ref([])     // 原生 AVFoundation 枚举到的完整设备列表（含 modelID/isContinuity），用于手动选相机 + 连接回执
 const selectedNativeId = ref('')  // 用户在「手动选相机」下拉框选中的 native 设备 uniqueID
 const nativeConnected = ref(null) // 连接回执：最近一次检测到的连续互通设备（iPhone）信息，null=未检测到
+const manualNativeId = ref('')    // 用户手动选中的设备 uniqueID（手动模式标志）：非空时 pollApple 不再自动抢开 iPhone
 const debugOn = ref(true) // debug 模式默认开：Apple 来源每轮变量原样显示+落盘，定位 iPhone 不出现卡在哪一步
 const debugLines = ref([])
 let debugSeq = 0
@@ -389,11 +390,13 @@ function stopNative() {
 }
 // 手动选相机：用户在下拉框选中某台 native 设备后打开它。
 // 连续互通设备走原生 AVFoundation 取帧；普通 USB/内置摄像头走 WebRTC（走 devices 列表的 deviceId）。
+// 选中后记 manualNativeId，pollApple 自动打开逻辑不再抢回 iPhone（问题：手动选海康只显示一秒又跳回 iPhone）。
 async function selectNativeDevice(uniqueID) {
   if (!uniqueID) return
   selectedNativeId.value = uniqueID
   const dev = nativeDevices.value.find(d => d.uniqueID === uniqueID)
   if (!dev) return
+  manualNativeId.value = uniqueID // 进入手动模式，禁止 pollApple 自动抢开
   if (dev.isContinuity) {
     // iPhone/iPad 连续互通：走原生 AVFoundation（Chromium 枚举不到它）
     await startNative(dev)
@@ -401,6 +404,8 @@ async function selectNativeDevice(uniqueID) {
     // 普通摄像头（海康 USB / 内置）：回到 WebRTC 打开。先按 label 在 devices 列表里找对应 deviceId
     error.value = ''
     status.value = `正在打开「${dev.label}」…`
+    // 先停掉可能还在跑的 native 流，避免 iPhone 画面残留
+    if (nativeRunning.value) stopNative()
     const matched = devices.value.find(d => d.label && d.label === dev.label) || devices.value[0]
     if (matched) { await openDevice(matched.deviceId) }
     else { error.value = `「${dev.label}」未在 WebRTC 设备列表中找到 deviceId，请点「获取权限」后重试。`; status.value = error.value }
@@ -442,8 +447,15 @@ async function pollApple() {
     const ndev = (nat.devices||[]).find(d => d.isContinuity) || null
     if (ndev) {
       appleRecognized.value = true; modelText.value = ndev.label
-      // 连接回执：检测到 iPhone 连续互通相机，记录设备信息供界面弹「已连接」提示
-      nativeConnected.value = { label: ndev.label, modelID: ndev.modelID, uniqueID: ndev.uniqueID, isConnected: ndev.isConnected }
+      // 连接回执：只有设备真正在线（isConnected）才显示已连接；断开了就变灰
+      nativeConnected.value = ndev.isConnected
+        ? { label: ndev.label, modelID: ndev.modelID, uniqueID: ndev.uniqueID, isConnected: true }
+        : null
+      // 手动模式：用户已经手动选了某台设备，这里不再自动抢开，避免手动选海康被抢回 iPhone
+      if (manualNativeId.value) {
+        if (nativeRunning.value && nativeId.value === ndev.uniqueID) { status.value = `预览中：${ndev.label}（原生 AVFoundation）` }
+        return
+      }
       if (nativeRunning.value && nativeId.value === ndev.uniqueID) { status.value = `预览中：${ndev.label}（原生 AVFoundation）`; return }
       if (appleAutoOpen.value && !starting.value) { await startNative(ndev); return }
       status.value = `已识别到 iPhone 互联摄像头「${ndev.label}」（原生枚举，Chromium 列表为空），点「获取权限」或「开始预览」打开。`
@@ -729,6 +741,8 @@ async function requestPermission() {
 function onCategoryChange() {
   openSeq++ // 旧来源未完成的打开作废
   stopAppleWatch() // 切来源先停 Apple 后台识别
+  manualNativeId.value = '' // 切来源退出手动模式
+  nativeConnected.value = null
   if (!popoutActive.value) endCameraSession() // 切来源结束本次打开统计；独立窗预览中不结束，关窗回主窗继续计
   if (running.value) stopStream() // 切来源先停旧来源画面，不留错来源预览
   // 切来源必须复位忙碌标志：否则旧来源打开未完成时 starting/requesting 卡 true，
@@ -744,6 +758,7 @@ function onCategoryChange() {
 
 function stopStream(manual = false) {
   stopNative()
+  if (manual) { manualNativeId.value = ''; nativeConnected.value = null } // 手动停止：退出手动模式，清连接回执
   if (snapshotTimer) { clearInterval(snapshotTimer); snapshotTimer = null }
   if (recordDrawTimer) { clearInterval(recordDrawTimer); recordDrawTimer = null }
   networkMode.value = ''
@@ -1044,7 +1059,7 @@ onMounted(async () => {
     else if (cmd==='display' && payload) { mode.value = payload.mode === 'circle' ? 'circle' : 'normal'; mirror.value = !!payload.mirror; if (payload.circleSize) circleSize.value = payload.circleSize }
   })
   window.api?.onNativeFrame?.(f => { nativeFrame.value = f.data; nativeFrameCount++; if (actual.value && f.w) { actual.value.width = f.w; actual.value.height = f.h } })
-  window.api?.onNativeExit?.(t => { if (nativeRunning.value) { const stats = endCameraSession(); nativeRunning.value=false; running.value=false; status.value = `iPhone 互联摄像头已断开${t?.error ? '：'+t.error : ''}。${statsText(stats)}`; startAppleWatch() } })
+  window.api?.onNativeExit?.(t => { if (nativeRunning.value) { const stats = endCameraSession(); nativeRunning.value=false; running.value=false; nativeConnected.value = null; manualNativeId.value = ''; status.value = `iPhone 互联摄像头已断开${t?.error ? '：'+t.error : ''}。${statsText(stats)}`; startAppleWatch() } })
   document.addEventListener('fullscreenchange', onFullscreenChange)
   window.api?.onFullscreenChange?.(on => { isFullscreen.value = !!on })
   navigator.mediaDevices?.addEventListener?.('devicechange', onDeviceChange)
