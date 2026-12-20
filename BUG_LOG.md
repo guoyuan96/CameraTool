@@ -98,3 +98,12 @@
 - 问题1（连接状态检测错误）：用户点「停止」或手机点「暂停/断开」后，App 仍显示「iPhone 已连接成功」不变。根因：nativeConnected 只看 isContinuity（设备存在）不看 isConnected（在线状态），且点停止后 pollApple 每秒仍在跑又写回已连接。修复：nativeConnected 改为基于 ndev.isConnected 判断（断开→null→界面变灰）；stopStream(manual) 清 nativeConnected+manualNativeId；onNativeExit 清回执；onCategoryChange 清回执+手动模式。
 - 问题2（手动选海康只显示一秒又跳回 iPhone）：用户手动选海康 USB 后，pollApple 每秒跑发现 Apple 来源下无 apple 目标就走 native 分支 find(isContinuity) 找到 iPhone 又 startNative 抢回。根因：手动选择与 appleAutoOpen 自动打开冲突。修复：新增 manualNativeId 手动模式标志，selectNativeDevice 选中即设 manualNativeId；pollApple 里 manualNativeId 非空时跳过自动抢开，只更新回执/状态。
 - 问题3（前置摄像头切换）：实测确认 macOS 上连续互通相机 position 恒为 unspecified(0)、constituentDevices/isVirtualDevice 在 macOS 编译不可用（unavailable in macOS）、8 个 format 全为后置（最高 1920x1440）无任何前置 format/朝向标识。结论：苹果未向第三方开放 macOS 连续互通相机的前置切换 API（FaceTime 切前置用苹果私有 API），非代码 bug、无法程序化实现。
+
+## 2026-12-21 历史记录一键重连（新功能）
+- 诉求：已连过的设备（iPhone 连续互通 / 海康 USB），下次点历史记录直接连，不用再手动选。
+- 实现（src/App.vue，纯前端 + localStorage 持久化）：
+  1. 新增 deviceHistory ref + loadHistory/saveHistory（localStorage 键 camera-check-history，最多 20 条按时间倒序）。
+  2. recordHistory(dev)：按 uniqueID 去重，最新排前；startNative 成功、selectNativeDevice 打开普通摄像头成功时调用。
+  3. reconnectHistory(item)：一键重连——连续互通走原生（先查 nativeDevices，找不到再 nativeList，仍未宣告则提示「横放锁屏靠近 Mac」），普通摄像头走 WebRTC（按 label 匹配 deviceId）；点重连同时设 manualNativeId 进入手动模式防自动抢开。
+  4. 模板 Apple 来源下加「已连过的设备（一键重连）」按钮行，onMounted 时 loadHistory。
+- 验证：vite build 通过。未验证：真机断开后点历史重连是否稳定、历史持久化跨重启是否生效。

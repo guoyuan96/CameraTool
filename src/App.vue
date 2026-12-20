@@ -114,6 +114,51 @@ const nativeDevices = ref([])     // 原生 AVFoundation 枚举到的完整设�
 const selectedNativeId = ref('')  // 用户在「手动选相机」下拉框选中的 native 设备 uniqueID
 const nativeConnected = ref(null) // 连接回执：最近一次检测到的连续互通设备（iPhone）信息，null=未检测到
 const manualNativeId = ref('')    // 用户手动选中的设备 uniqueID（手动模式标志）：非空时 pollApple 不再自动抢开 iPhone
+const deviceHistory = ref([])     // 已连过的设备历史（localStorage 持久化），一键重连用
+const HISTORY_KEY = 'camera-check-history'
+function loadHistory() {
+  try { deviceHistory.value = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]') || [] }
+  catch { deviceHistory.value = [] }
+}
+function saveHistory() {
+  try { localStorage.setItem(HISTORY_KEY, JSON.stringify(deviceHistory.value.slice(0, 20))) } catch {}
+}
+// 记录一次成功连接：按 uniqueID 去重，最新的排前面
+function recordHistory(dev) {
+  if (!dev || !dev.uniqueID) return
+  const rest = deviceHistory.value.filter(h => h.uniqueID !== dev.uniqueID)
+  deviceHistory.value = [{ uniqueID: dev.uniqueID, label: dev.label, modelID: dev.modelID, isContinuity: !!dev.isContinuity, at: Date.now() }, ...rest].slice(0, 20)
+  saveHistory()
+}
+// 一键重连：点历史记录里的设备直接连。连续互通走原生，普通摄像头走 WebRTC。
+async function reconnectHistory(item) {
+  error.value = ''
+  manualNativeId.value = item.uniqueID // 手动模式，禁止自动抢开
+  selectedNativeId.value = item.uniqueID
+  if (item.isContinuity) {
+    // 连续互通：需要系统已宣告该设备，从 nativeDevices 找；找不到就用当前 nativeList 结果
+    let dev = nativeDevices.value.find(d => d.uniqueID === item.uniqueID)
+    if (!dev) {
+      const nat = await nativeList()
+      nativeDevices.value = nat.devices || []
+      dev = nativeDevices.value.find(d => d.uniqueID === item.uniqueID)
+    }
+    if (!dev) {
+      error.value = `「${item.label}」当前未宣告（iPhone 未连接或未横放锁屏）。请把 iPhone 横放锁屏靠近 Mac 后重试。`
+      status.value = error.value
+      manualNativeId.value = ''
+      return
+    }
+    await startNative(dev)
+  } else {
+    // 普通摄像头：走 WebRTC，先按 label 匹配 deviceId
+    if (nativeRunning.value) stopNative()
+    status.value = `正在重连「${item.label}」…`
+    const matched = devices.value.find(d => d.label && d.label === item.label) || devices.value[0]
+    if (matched) { await openDevice(matched.deviceId) }
+    else { error.value = `「${item.label}」当前未连接，请插上设备后重试。`; status.value = error.value; manualNativeId.value = '' }
+  }
+}
 const debugOn = ref(true) // debug 模式默认开：Apple 来源每轮变量原样显示+落盘，定位 iPhone 不出现卡在哪一步
 const debugLines = ref([])
 let debugSeq = 0
@@ -376,6 +421,7 @@ async function startNative(dev) {
   if (!r?.ok) { error.value = `原生连续互通打开失败：${r?.error||'helper 未响应'}`; status.value = error.value; return false }
   nativeRunning.value = true; nativeId.value = dev.uniqueID; running.value = true
   appleRecognized.value = true
+  recordHistory(dev) // 记录到「已连过的设备」历史，下次一键重连
   actual.value = { width: dev.maxWidth||0, height: dev.maxHeight||0, label: dev.label, type: 'apple' }
   modelText.value = dev.label; error.value = ''
   status.value = `预览中：${dev.label}（原生 AVFoundation）`
@@ -407,7 +453,7 @@ async function selectNativeDevice(uniqueID) {
     // 先停掉可能还在跑的 native 流，避免 iPhone 画面残留
     if (nativeRunning.value) stopNative()
     const matched = devices.value.find(d => d.label && d.label === dev.label) || devices.value[0]
-    if (matched) { await openDevice(matched.deviceId) }
+    if (matched) { await openDevice(matched.deviceId); if (running.value) recordHistory(dev) }
     else { error.value = `「${dev.label}」未在 WebRTC 设备列表中找到 deviceId，请点「获取权限」后重试。`; status.value = error.value }
   }
 }
@@ -1026,6 +1072,7 @@ watch(mode, async () => {
 })
 function onDeviceChange() { if (category.value === 'apple') pollApple(); else refreshDevices({ auto: true }) }
 onMounted(async () => {
+  loadHistory() // 载入「已连过的设备」历史，供一键重连
   dbg('api接口', { hasApi: !!window.api, apiVersion: window.api?.apiVersion || 0, keys: window.api ? Object.keys(window.api) : [] })
   window.api?.onPopoutClosed?.(() => {
     const wasRunning = popoutRunning.value || popoutWasRunning
@@ -1187,6 +1234,15 @@ onBeforeUnmount(() => {
           </option>
         </select>
       </label>
+
+      <div v-if="deviceHistory.length" class="history-row">
+        <span class="native-select-label">已连过的设备（一键重连）</span>
+        <div class="history-btns">
+          <button v-for="h in deviceHistory" :key="h.uniqueID" type="button" class="btn small history-btn" @click="reconnectHistory(h)">
+            {{ h.isContinuity ? '📱' : '📷' }} {{ h.label }}
+          </button>
+        </div>
+      </div>
     </div>
 
     <p class="status-line">{{ status }}</p>
@@ -1329,6 +1385,9 @@ h1{font-size:20px;margin:0 0 12px} h2{font-size:15px;margin:0}
 .native-select{display:flex;flex-direction:column;gap:4px}
 .native-select-label{font-size:12px;color:#475569}
 .native-sel{width:100%;max-width:520px;font-size:13px}
+.history-row{display:flex;flex-direction:column;gap:6px}
+.history-btns{display:flex;flex-wrap:wrap;gap:6px}
+.history-btn{font-size:12px;padding:4px 10px}
 .frame .lan-img,.circle .lan-img{width:100%;height:100%;object-fit:cover;pointer-events:none}
 .stage.is-fullscreen .frame .lan-img,.popout.is-fullscreen .frame .lan-img{width:100%;height:100%;object-fit:cover}
 .debug-panel{margin:8px 0;border:1px solid #cbd5e1;border-radius:10px;background:#0f172a;color:#e2e8f0;padding:8px 10px}
