@@ -2,8 +2,15 @@
 // requestPermission 返回 { granted, status, platform, error? }，界面据此显示结果，不能丢弃返回值
 const { contextBridge, ipcRenderer } = require('electron')
 contextBridge.exposeInMainWorld('api', {
+  apiVersion: 2,
   permission: () => ipcRenderer.invoke('camera:permission'),
-  continuityDiagnose: () => ipcRenderer.invoke('camera:continuity-diagnose'),
+  debugLog: (line) => ipcRenderer.invoke('debug:log', line),
+  nativeList: () => ipcRenderer.invoke('native:list'),
+  nativeStart: (id) => ipcRenderer.invoke('native:start', id),
+  nativeStop: () => ipcRenderer.invoke('native:stop'),
+  onNativeFrame: (cb) => ipcRenderer.on('native:frame', (_e, f) => cb(f)),
+  onNativeLog: (cb) => ipcRenderer.on('native:log', (_e, t) => cb(t)),
+  onNativeExit: (cb) => ipcRenderer.on('native:exit', (_e, t) => cb(t)),
   scanLan: () => ipcRenderer.invoke('camera:scan-lan'),
   requestPermission: () => ipcRenderer.invoke('camera:request-permission'),
   windowMode: (on) => ipcRenderer.invoke('window:window-mode', !!on),

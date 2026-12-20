@@ -1,5 +1,8 @@
 node_modules/
 dist/
-*.app
-.DS_Store
-npm-debug.log*
+release/
+renderer-dist/
+
+# 原生 helper 编译产物（源码 native/*.swift 和 Info.plist 才入库）
+native/continuity-helper
+native/_CodeSignature/

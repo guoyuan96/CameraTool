@@ -5,8 +5,10 @@
     "files": [
       "main.js",
       "preload.js",
-      "dist/**",
-      "package.json"
+      "renderer-dist/**",
+      "package.json",
+      "!dist/**",
+      "!release/**"
     ],
     "mac": {
       "extendInfo": {
@@ -25,7 +27,16 @@
       "target": "nsis",
       "icon": "build/icon.png"
     },
-    "icon": "build/icon.png"
+    "icon": "build/icon.png",
+    "extraResources": [
+      {
+        "from": "native/continuity-helper",
+        "to": "native/continuity-helper"
+      }
+    ],
+    "directories": {
+      "output": "release"
+    }
   },
   "dependencies": {
     "vue": "^3.5.13"
@@ -43,7 +54,7 @@
   "scripts": {
     "build": "vite build",
     "dev": "vite",
-    "pack": "vite build && electron-builder",
+    "pack": "vite build && bash scripts/build-native.sh && electron-builder",
     "start": "vite build && electron ."
   },
   "version": "1.0.0"

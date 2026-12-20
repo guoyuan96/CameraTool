@@ -29,6 +29,66 @@ const recordSeconds = ref(0)
 const popoutActive = ref(false) // 独立窗口已打开：主窗四按钮经 IPC 控制独立窗画面
 const popoutRunning = ref(false)
 const popoutRecording = ref(false)
+const popoutRecordSeconds = ref(0) // 独立窗回报的当前录制秒数，主窗按钮/统计同步显示
+// 打开相机计时：拿到画面（running 变 true / 独立窗回报 running）开始计，点「停止」结束统计。
+// 拖出独立窗口、关独立窗回主窗都算同一次打开，计时不清零、不中断；切来源/设备断开才结束本次。
+const cameraSeconds = ref(0)
+const totalRecordSeconds = ref(0) // 本次打开相机期间录制总时长（已完成录制累加）
+const lastRecordSeconds = ref(0)  // 最近一次录制时长
+let cameraTimer = null, cameraStartedAt = 0, cameraSessionActive = false
+let recordStartedAt = 0
+let popoutWasRunning = false, popoutStoppedByUser = false, resumingFromPopout = false
+let popoutReturn = null // 拖出时记下的来源/选中设备/局域网地址，关独立窗后按原样恢复主窗预览
+function formatDuration(sec) {
+  const t = Math.max(0, Math.floor(Number(sec) || 0))
+  const h = String(Math.floor(t / 3600)).padStart(2, '0')
+  const m = String(Math.floor(t % 3600 / 60)).padStart(2, '0')
+  const ss = String(t % 60).padStart(2, '0')
+  return `${h}:${m}:${ss}`
+}
+function cameraElapsed() {
+  return cameraSessionActive && cameraStartedAt
+    ? Math.max(0, Math.floor((Date.now() - cameraStartedAt) / 1000))
+    : cameraSeconds.value
+}
+function currentRecordSeconds() {
+  if (popoutRecording.value) return popoutRecordSeconds.value
+  if (recording.value && recordStartedAt) return Math.max(0, Math.floor((Date.now() - recordStartedAt) / 1000))
+  return recordSeconds.value
+}
+function displayRecordSeconds() {
+  if (recording.value || popoutRecording.value) return currentRecordSeconds()
+  return totalRecordSeconds.value || lastRecordSeconds.value
+}
+function beginCameraSession(elapsedSec = 0) {
+  if (cameraSessionActive) return
+  cameraSessionActive = true
+  cameraStartedAt = Date.now() - Math.max(0, elapsedSec) * 1000
+  cameraSeconds.value = Math.max(0, Math.floor(elapsedSec))
+  totalRecordSeconds.value = 0
+  lastRecordSeconds.value = 0
+  if (!recording.value) recordSeconds.value = 0
+  if (!popoutRecording.value) popoutRecordSeconds.value = 0
+  if (cameraTimer) clearInterval(cameraTimer)
+  cameraTimer = setInterval(() => { cameraSeconds.value = cameraElapsed() }, 500)
+}
+// 结束本次打开统计，返回 { camera, record }；录制总时长含正在录的当前一段（落盘完成时再累加进 total，不重复计）
+function endCameraSession() {
+  if (!cameraSessionActive) return null
+  cameraSeconds.value = cameraElapsed()
+  const stats = {
+    camera: cameraSeconds.value,
+    record: totalRecordSeconds.value + ((recording.value || popoutRecording.value) ? currentRecordSeconds() : 0)
+  }
+  cameraSessionActive = false
+  cameraStartedAt = 0
+  if (cameraTimer) { clearInterval(cameraTimer); cameraTimer = null }
+  return stats
+}
+function statsText(stats) {
+  if (!stats) return ''
+  return `打开相机 ${formatDuration(stats.camera)}，录制共 ${formatDuration(stats.record)}。`
+}
 const windowMode = ref(false)   // 窗口模式：预览占满应用窗口，应用窗口贴合屏幕工作区（不遮菜单栏/Dock）
 // 监控摄像头走局域网：画面地址（MJPEG/快照图/MP4）、扫描到的局域网设备、当前网络画面类型
 const lanUrl = ref(_params.get('lanUrl') || '')
@@ -45,12 +105,23 @@ const appleRecognized = ref(null)
 const appleAutoOpen = ref(false)
 let appleWatchTimer = null
 let applePolling = false
-const appleProbedIds = new Set()     // 无权限时已逐台核对过真实名字的设备，避免每秒重复打开错来源摄像头
-let appleWakeTried = false           // 已授权但枚举为空时，是否已试过 getUserMedia 唤醒连续互通相机（避免每秒重复拉流）
-// Apple 来源连接诊断：蓝牙/连续互通宣告状态，帮用户判断「连没连上」
-const diag = ref(null)               // { bluetooth, blePeer, wifi, camera, hint }
-const diagLoading = ref(false)
-let diagTimer = null
+const appleProbedIds = new Set()
+const nativeFrame = ref('')   // 原生 AVFoundation helper 的 JPEG 帧（Chromium 枚举不到 iPhone 时走这条）
+const nativeRunning = ref(false)
+const nativeId = ref('')
+let nativeFrameCount = 0
+const nativeDevices = ref([])     // 原生 AVFoundation 枚举到的完整设备列表（含 modelID/isContinuity），用于手动选相机 + 连接回执
+const selectedNativeId = ref('')  // 用户在「手动选相机」下拉框选中的 native 设备 uniqueID
+const nativeConnected = ref(null) // 连接回执：最近一次检测到的连续互通设备（iPhone）信息，null=未检测到
+const debugOn = ref(true) // debug 模式默认开：Apple 来源每轮变量原样显示+落盘，定位 iPhone 不出现卡在哪一步
+const debugLines = ref([])
+let debugSeq = 0
+function dbg(tag, vars) {
+  if (!debugOn.value) return
+  const line = `#${++debugSeq} ${new Date().toLocaleTimeString('zh-CN',{hour12:false})} [${tag}] ` + JSON.stringify(vars)
+  debugLines.value = [...debugLines.value.slice(-79), line]
+  window.api?.debugLog?.(line).catch(() => {})
+}     // 无权限时已逐台核对过真实名字的设备，避免每秒重复打开错来源摄像头
 let snapshotTimer = null
 let recordDrawTimer = null
 
@@ -58,6 +129,7 @@ let stream = null
 let currentDeviceId = '' // 当前预览流的 deviceId，避免重复打开同一台摄像头导致连续互通闪断
 let frameCount = 0, fpsTimer = null, rvfcId = null
 let refreshPromise = null
+let openSeq = 0 // 切来源/停止时递增，旧来源未完成的打开结果一律作废，不串台、不卡按钮
 let recorder = null, recordChunks = [], recordTimer = null
 
 const CATEGORY_LABELS = {
@@ -74,19 +146,10 @@ const CONNECT_HINT = {
 }
 const DENIED_TEXT = '摄像头权限被拒绝：请到「系统设置 → 隐私与安全性 → 摄像头」打开本 App，然后点「获取权限」。如果列表里没有本 App 或点了仍不弹窗，在终端执行 tccutil reset Camera com.guoyuan.camera-check 后重开 App 再点「获取权限」。'
 
-// 按系统读取到的设备名归类；型号直接显示设备名原文，不另编型号。
-// 连续互通相机的关键特征：显示名是「"<设备名>"的相机」（中文系统）或「"<Device Name>" Camera」（英文系统），
-// 设备名是用户自己起的（HPP、小郭、John's iPhone、iPad Air…），与具体名字无关。
-// 可靠特征有二：①中文「xxx的相机」后缀；②英文「"..." Camera」——设备名被引号包裹且以 Camera 结尾。
-// 普通 USB 摄像头名（Logitech BRIO 4K Stream Camera）不带引号，靠这个区分开，避免误判。
+// 按系统读取到的设备名归类；型号直接显示设备名原文，不另编型号
 function classify(label) {
   const t = (label || '').toLowerCase()
-  // 中文系统：xxx的相机（连续互通相机，与设备名无关）
-  if (/的相机/.test(t)) return 'apple'
-  // 英文系统：带引号的 "... Camera"（连续互通相机）；引号内的名字可能是任意设备名
-  if (/["“”']\s*[\w\s.\-']+["“”']\s*camera\s*$/.test(t)) return 'apple'
-  // 兜底：设备名里带 iPhone/iPad/连续性互通字样的（老系统或特殊命名）
-  if (/iphone|ipad|continuity|连续互通|facetime/.test(t)) return 'apple'
+  if (/iphone|ipad|mac|continuity|连续互通|facetime/.test(t)) return 'apple'
   if (/hikvision|海康|ezviz|萤石|xiaomi|小米|监控|ipc|imou|乐橙/.test(t)) return 'monitor'
   if (/dji|action|pocket|osmo|nikon|尼康|fujifilm|富士|canon|佳能|sony|索尼|gopro|insta360/.test(t)) return 'camera'
   return 'usb'
@@ -104,19 +167,15 @@ function syncModel() {
 }
 const grantedPrefix = () => (permissionState.value === 'granted' ? '已获得摄像头权限，' : '')
 
-// 只枚举不请求权限：无权限时系统可能只给占位项（label 为空，连续互通相机连 deviceId 也常为空）。
-// 这类占位项也要进列表（deviceId 用稳定索引兜底），否则 Apple 来源下未授权时
-// 系统其实已宣告 iPhone 却因为 deviceId 为空被丢掉，识别流程（pollApple/openByCategory）永远找不到它。
+// 只枚举不请求权限：无权限时系统可能只给占位项（deviceId 为空），这类不进列表，只记 rawCount
 async function enumerateOnly() {
   const all = await navigator.mediaDevices.enumerateDevices()
   const inputs = all.filter(d => d.kind === 'videoinput')
-  // 同一设备名在同一轮枚举里靠输入下标稳定；deviceId 为空的占位项用 `__empty_<i>` 兜底，
-  // 避免被后续 filter(d => d.deviceId) 丢光，同时不会和真实 deviceId 撞名。
-  const list = inputs.map((d, i) => ({
-    deviceId: d.deviceId || `__empty_${i}`,
-    label: d.label || '',
+  const list = inputs.filter(d => d.deviceId).map((d, i) => ({
+    deviceId: d.deviceId,
+    label: d.label || `摄像头 ${i + 1}`,
     hasLabel: !!d.label,
-    type: d.label ? classify(d.label) : ''
+    type: classify(d.label)
   }))
   return { list, raw: inputs.length }
 }
@@ -147,14 +206,13 @@ function setStatusFromDevices() {
 // getUserMedia 失败按原因给状态行，绝不静默清空
 function reportMediaError(e, action) {
   const name = e?.name || ''
-  const msg = e?.message || ''
   if (name === 'NotAllowedError' || name === 'SecurityError') {
     permissionState.value = 'denied'
     error.value = DENIED_TEXT
     status.value = DENIED_TEXT
   } else if (name === 'NotFoundError' || name === 'OverconstrainedError') {
-    error.value = `没有获取到任何设备（${name}${msg ? '：' + msg : ''}）：先连接设备让 Mac 识别到摄像头，再点「获取权限」。`
-    status.value = `${grantedPrefix()}未检测到摄像头（${name}）：请先连接设备：${CONNECT_HINT[category.value]}Mac 识别到后再点「获取权限」。无设备时点「获取权限」也拿不到画面。`
+    error.value = '没有获取到任何设备：先连接设备让 Mac 识别到摄像头，再点「获取权限」。'
+    status.value = `${grantedPrefix()}未检测到摄像头，请先连接设备：${CONNECT_HINT[category.value]}Mac 识别到后再点「获取权限」。无设备时点「获取权限」也拿不到画面。`
   } else if (name === 'NotReadableError' || name === 'AbortError') {
     error.value = '摄像头无法读取，可能被其他软件占用：关闭占用摄像头的软件后点「开始预览」重试。'
     status.value = error.value
@@ -177,17 +235,19 @@ async function adoptStream(newStream, device) {
   if (device) selectedId.value = device.deviceId
   track.onended = () => {
     const wasApple = category.value === 'apple' && (device?.type === 'apple' || classify(device?.label || track.label || '') === 'apple')
+    const stats = endCameraSession()
     stopStream()
     if (wasApple) {
       appleRecognized.value = false
       error.value = ''
-      status.value = 'iPhone 互联摄像头已断开。'
+      status.value = `iPhone 互联摄像头已断开。${statsText(stats)}`
       startAppleWatch()
     } else {
-      status.value = '摄像头已断开：重新连接设备后点「开始预览」。'
+      status.value = `摄像头已断开：重新连接设备后点「开始预览」。${statsText(stats)}`
       refreshDevices({ auto: true })
     }
   }
+  await upgradeToHighest(track)
   if (fpsTimer) { clearInterval(fpsTimer); fpsTimer = null }
   if (rvfcId && videoEl.value?.cancelVideoFrameCallback) videoEl.value.cancelVideoFrameCallback(rvfcId)
   rvfcId = null
@@ -210,13 +270,39 @@ async function adoptStream(newStream, device) {
 }
 
 function videoConstraints(deviceId) {
-  // 不设期望分辨率/帧率选项：只按设备打开，界面只报系统实际给的分辨率和实测帧率。
-  // deviceId 为空的占位项（`__empty_*`）不能用 exact 匹配（会 OverconstrainedError），
-  // 退化成无约束默认请求，打开后靠 track 的真实 label/deviceId 判断是不是 iPhone。
-  if (deviceId && !String(deviceId).startsWith('__empty_')) {
-    return { audio: false, video: { deviceId: { exact: deviceId } } }
+  // 必须带分辨率约束：不带时 Chromium 按默认 640×480 打开，2K USB 摄像头也只给 640。
+  // 用 ideal 请求 4K 上限，浏览器按 fitness 选设备能给的最高档（2K 设备给 2560×1440，
+  // 达不到的设备自动降到它自己的最高档，不会因 exact 达不到而打开失败）。
+  // 不约束帧率，避免为凑 30fps 被降到低分辨率档；界面仍只报实际分辨率和实测帧率。
+  const video = { width: { ideal: 3840 }, height: { ideal: 2160 } }
+  if (deviceId) video.deviceId = { exact: deviceId }
+  return { audio: false, video }
+}
+
+// 打开后按 track 能力再核一遍：能力上限明显高于当前档时 applyConstraints 升到最高档。
+// 覆盖探测流直接 adopt 的路径（探测时若被驱动给了低档，这里补升）；
+// exact 组合不存在（宽高上限不在同一模式）时退 ideal，仍失败就保留当前流不中断预览。
+async function upgradeToHighest(track) {
+  if (!track?.getCapabilities || !track.applyConstraints) return
+  try {
+    const caps = track.getCapabilities() || {}
+    const st = track.getSettings ? track.getSettings() : {}
+    const targetW = Math.min(caps.width?.max || 0, 3840)
+    const targetH = Math.min(caps.height?.max || 0, 2160)
+    dbg('分辨率能力', { label: track.label || '', current: `${st.width || 0}x${st.height || 0}`, capMax: `${caps.width?.max || 0}x${caps.height?.max || 0}` })
+    if (!targetW || !targetH) return
+    if (targetW <= (st.width || 0) * 1.02 && targetH <= (st.height || 0) * 1.02) return
+    const base = st.deviceId ? { deviceId: { exact: st.deviceId } } : {}
+    try {
+      await track.applyConstraints({ ...base, width: { exact: targetW }, height: { exact: targetH } })
+    } catch {
+      await track.applyConstraints({ ...base, width: { ideal: targetW }, height: { ideal: targetH } })
+    }
+    const after = track.getSettings ? track.getSettings() : {}
+    dbg('分辨率升级后', { label: track.label || '', actual: `${after.width || 0}x${after.height || 0}` })
+  } catch (e) {
+    dbg('分辨率升级失败保留当前流', { label: track.label || '', error: e?.name || String(e?.message || e) })
   }
-  return { audio: false, video: true }
 }
 
 // 打开指定设备并预览；已在预览同一台时直接返回，不停流重开（防连续互通闪断）
@@ -224,33 +310,21 @@ async function openDevice(deviceId) {
   if (running.value && currentDeviceId && currentDeviceId === deviceId) return true
   if (starting.value) return false
   const device = devices.value.find(d => d.deviceId === deviceId) || null
+  const seq = ++openSeq
   stopStream()
   starting.value = true
   status.value = `正在打开「${device?.label || '摄像头'}」…`
   try {
-    // 连续互通相机（apple 类型）的 deviceId 是无线虚拟设备、会话级不稳定，
-    // 用 exact deviceId 请求容易 NotFoundError/OverconstrainedError；Mac mini 上它通常也是
-    // 唯一摄像头，直接用无约束 {video:true} 拿到默认设备即可，再核对真实 label 是不是 iPhone。
-    const isApple = device?.type === 'apple' || classify(device?.label || '') === 'apple'
-    const constraints = isApple ? { audio: false, video: true } : videoConstraints(deviceId)
-    const newStream = await navigator.mediaDevices.getUserMedia(constraints)
-    const track = newStream.getVideoTracks()[0]
-    // 无约束请求可能拿到别的默认摄像头：核对真实 label，不是目标类别就停掉
-    const realLabel = track?.label || device?.label || ''
-    if (isApple && classify(realLabel) !== 'apple') {
-      newStream.getTracks().forEach(t => t.stop())
-      error.value = `默认摄像头「${realLabel}」不是 iPhone 互联摄像头，请确认系统相机列表里 iPhone 已宣告。`
-      status.value = error.value
-      return false
-    }
+    const newStream = await navigator.mediaDevices.getUserMedia(videoConstraints(deviceId))
+    if (seq !== openSeq) { newStream.getTracks().forEach(t => t.stop()); return false } // 已切来源，旧流作废
     permissionState.value = 'granted'
     await adoptStream(newStream, device)
     return true
   } catch (e) {
-    reportMediaError(e, '打开摄像头')
+    if (seq === openSeq) reportMediaError(e, '打开摄像头')
     return false
   } finally {
-    starting.value = false
+    if (seq === openSeq) starting.value = false
   }
 }
 
@@ -288,20 +362,63 @@ async function refreshDevices(opts = {}) {
 function appleOthersText() {
   const others = devices.value.filter(d => d.hasLabel && d.type !== 'apple').map(d => d.label)
   if (others.length) return `系统当前只识别到：${others.join('、')}`
-  if (devices.value.length) return '系统已识别到摄像头，但还没拿到设备名（未授权）——点「获取权限」授权后才能确认是不是 iPhone'
-  return '系统当前没有识别到任何摄像头：先按连接步骤把 iPhone 连上（同 Apple ID、蓝牙/Wi-Fi 开、靠近 Mac 或 USB 信任）'
+  if (devices.value.length) return '系统当前识别到的摄像头都还没拿到设备名（未授权）'
+  return '系统当前一个摄像头都没识别到'
+}
+async function nativeList() {
+  try { const r = await window.api?.nativeList?.(); return r || { ok:false, error:'native 接口未加载', devices:[] } }
+  catch(e){ return { ok:false, error:String(e?.message||e), devices:[] } }
+}
+async function startNative(dev) {
+  if (nativeRunning.value && nativeId.value === dev.uniqueID) return true
+  const r = await window.api?.nativeStart?.(dev.uniqueID)
+  if (!r?.ok) { error.value = `原生连续互通打开失败：${r?.error||'helper 未响应'}`; status.value = error.value; return false }
+  nativeRunning.value = true; nativeId.value = dev.uniqueID; running.value = true
+  appleRecognized.value = true
+  actual.value = { width: dev.maxWidth||0, height: dev.maxHeight||0, label: dev.label, type: 'apple' }
+  modelText.value = dev.label; error.value = ''
+  status.value = `预览中：${dev.label}（原生 AVFoundation）`
+  nativeFrameCount = 0
+  if (fpsTimer) clearInterval(fpsTimer)
+  fpsTimer = setInterval(() => { measuredFps.value = nativeFrameCount; nativeFrameCount = 0 }, 1000)
+  return true
+}
+function stopNative() {
+  if (nativeRunning.value) window.api?.nativeStop?.().catch(()=>{})
+  nativeRunning.value = false; nativeId.value = ''; nativeFrame.value = ''
+}
+// 手动选相机：用户在下拉框选中某台 native 设备后打开它。
+// 连续互通设备走原生 AVFoundation 取帧；普通 USB/内置摄像头走 WebRTC（走 devices 列表的 deviceId）。
+async function selectNativeDevice(uniqueID) {
+  if (!uniqueID) return
+  selectedNativeId.value = uniqueID
+  const dev = nativeDevices.value.find(d => d.uniqueID === uniqueID)
+  if (!dev) return
+  if (dev.isContinuity) {
+    // iPhone/iPad 连续互通：走原生 AVFoundation（Chromium 枚举不到它）
+    await startNative(dev)
+  } else {
+    // 普通摄像头（海康 USB / 内置）：回到 WebRTC 打开。先按 label 在 devices 列表里找对应 deviceId
+    error.value = ''
+    status.value = `正在打开「${dev.label}」…`
+    const matched = devices.value.find(d => d.label && d.label === dev.label) || devices.value[0]
+    if (matched) { await openDevice(matched.deviceId) }
+    else { error.value = `「${dev.label}」未在 WebRTC 设备列表中找到 deviceId，请点「获取权限」后重试。`; status.value = error.value }
+  }
 }
 async function pollApple() {
   if (applePolling || category.value !== 'apple') return
   applePolling = true
   try {
     const { list, raw } = await enumerateOnly()
+    dbg('pollApple枚举', { raw, list: list.map(d => ({ label: d.label, hasLabel: d.hasLabel, type: d.type, deviceId: (d.deviceId||'').slice(0,8) })), permissionState: permissionState.value, appleAutoOpen: appleAutoOpen.value, running: running.value, currentDeviceId: (currentDeviceId||'').slice(0,8), selectedId: (selectedId.value||'').slice(0,8), probed: [...appleProbedIds].map(x=>x.slice(0,8)) })
     if (category.value !== 'apple') return
     devices.value = list
     rawCount.value = raw
     checked.value = true
     syncSelection()
     const target = list.find(d => d.type === 'apple' && d.hasLabel) || null
+    dbg('pollApple判断', { target: target ? target.label : null, appleRecognized: appleRecognized.value })
     if (target) {
       appleRecognized.value = true
       syncModel()
@@ -317,6 +434,23 @@ async function pollApple() {
       }
       return
     }
+    // Chromium 枚举不到（debug 实测 raw=0）时走原生 AVFoundation DiscoverySession
+    const nat = await nativeList()
+    dbg('native枚举', { ok: nat.ok, error: nat.error || '', auth: nat.auth, optIn: nat.optIn, bundleId: nat.bundleId, waitedMs: nat.waitedMs, connectedEvents: nat.connectedEvents, defaultContinuity: nat.defaultContinuity, devices: (nat.devices||[]).map(d=>({label:d.label,isContinuity:d.isContinuity,isConnected:d.isConnected,modelID:d.modelID})) })
+    // 把原生枚举到的完整设备列表存起来，供「手动选相机」下拉框使用（含海康 USB + iPhone 连续互通）
+    nativeDevices.value = nat.devices || []
+    const ndev = (nat.devices||[]).find(d => d.isContinuity) || null
+    if (ndev) {
+      appleRecognized.value = true; modelText.value = ndev.label
+      // 连接回执：检测到 iPhone 连续互通相机，记录设备信息供界面弹「已连接」提示
+      nativeConnected.value = { label: ndev.label, modelID: ndev.modelID, uniqueID: ndev.uniqueID, isConnected: ndev.isConnected }
+      if (nativeRunning.value && nativeId.value === ndev.uniqueID) { status.value = `预览中：${ndev.label}（原生 AVFoundation）`; return }
+      if (appleAutoOpen.value && !starting.value) { await startNative(ndev); return }
+      status.value = `已识别到 iPhone 互联摄像头「${ndev.label}」（原生枚举，Chromium 列表为空），点「获取权限」或「开始预览」打开。`
+      return
+    }
+    nativeConnected.value = null // 未检测到连续互通设备，清空回执
+    if (nativeRunning.value) { const stats = endCameraSession(); stopNative(); running.value = false; status.value = `iPhone 互联摄像头已断开。${statsText(stats)}` }
     // 没带名字的设备：已授权时名字应该能拿到；未授权且用户已点获取权限时逐台核对一次真实名字
     const unlabeled = list.filter(d => !d.hasLabel && !appleProbedIds.has(d.deviceId))
     if (unlabeled.length && appleAutoOpen.value && permissionState.value !== 'granted' && !running.value) {
@@ -343,32 +477,10 @@ async function pollApple() {
       devices.value = again.list; rawCount.value = again.raw; syncSelection()
       if (again.list.some(d => d.type === 'apple' && d.hasLabel)) { applePolling = false; return pollApple() }
     }
-    // 关键修复：系统已宣告连续互通相机、权限也已 granted，但 enumerateDevices() 仍返回空
-    // （Chromium 对 Continuity Camera 的已知行为：没成功 getUserMedia 前不暴露该设备）。
-    // 这时主动用无约束 getUserMedia 拉一次流「唤醒」连续互通相机，再重新枚举，避免死锁。
-    if (!list.length && appleAutoOpen.value && permissionState.value === 'granted' && !running.value && !appleWakeTried) {
-      appleWakeTried = true
-      let wake = null
-      try { wake = await navigator.mediaDevices.getUserMedia({ audio: false, video: true }) }
-      catch (e) { appleWakeTried = false; reportMediaError(e, '请求摄像头权限'); return }
-      const track = wake.getVideoTracks()[0]
-      const realLabel = track?.label || ''
-      const realType = classify(realLabel)
-      if (realType === 'apple') {
-        appleRecognized.value = true
-        await adoptStream(wake, { deviceId: track.getSettings?.().deviceId || '', label: realLabel, type: realType })
-        return
-      }
-      // 拉到的不是 iPhone（是别的默认摄像头）：停掉，再重新枚举看有没有 iPhone 暴露出来
-      wake.getTracks().forEach(t => t.stop())
-      const again = await enumerateOnly()
-      devices.value = again.list; rawCount.value = again.raw; syncSelection()
-      if (again.list.some(d => d.type === 'apple' && d.hasLabel)) { applePolling = false; return pollApple() }
-      appleWakeTried = false // 允许下次再试
-    }
     if (running.value && currentDeviceId && !list.some(d => d.deviceId === currentDeviceId)) {
+      const stats = endCameraSession()
       stopStream()
-      status.value = 'iPhone 互联摄像头已断开。'
+      status.value = `iPhone 互联摄像头已断开。${statsText(stats)}`
     }
     appleRecognized.value = permissionState.value === 'granted' || list.some(d => d.hasLabel) ? false : null
     syncModel()
@@ -376,7 +488,7 @@ async function pollApple() {
       error.value = ''
       status.value = appleRecognized.value === null
         ? `还没获得摄像头权限，确认不了系统有没有识别到 iPhone（${appleOthersText()}）。点「获取权限」。`
-        : `未识别到 iPhone 互联摄像头（${appleOthersText()}）。`
+        : `未识别到 iPhone 互联摄像头（${appleOthersText()}）。iPhone 没宣告连接：插 USB 线重新添加（在 iPhone 上点过「断开连接」后无线不会自己回来），并确认连续互通相机开关开着。`
     }
   } catch (e) {
     status.value = `查系统摄像头列表失败：${e?.name || e?.message || e}`
@@ -393,30 +505,6 @@ function stopAppleWatch() {
   if (appleWatchTimer) { clearInterval(appleWatchTimer); appleWatchTimer = null }
   appleWatching.value = false
   appleAutoOpen.value = false
-  appleWakeTried = false
-}
-
-// Apple 来源连接诊断：读系统蓝牙/连续互通宣告状态，绿/红/黄点实时反馈「连没连上」
-async function runDiagnose() {
-  if (category.value !== 'apple') return
-  diagLoading.value = true
-  try {
-    const r = await window.api?.continuityDiagnose?.()
-    diag.value = (r && r.ok) ? r : null
-  } catch { diag.value = null } finally { diagLoading.value = false }
-}
-function startDiagnose() {
-  if (category.value !== 'apple') return
-  if (diagTimer) { runDiagnose(); return }
-  runDiagnose()
-  diagTimer = setInterval(runDiagnose, 3000) // 每 3 秒刷一次，不用太频繁
-}
-function stopDiagnose() {
-  if (diagTimer) { clearInterval(diagTimer); diagTimer = null }
-}
-function permissionLabel() {
-  const m = { granted: '已授权', denied: '被拒绝', restricted: '受限制', 'not-determined': '未决定', unknown: '未知' }
-  return m[permissionState.value] || '未知'
 }
 
 // 按来源找设备并打开，这是「获取权限/开始预览」的核心判断：
@@ -639,17 +727,23 @@ async function requestPermission() {
 }
 
 function onCategoryChange() {
+  openSeq++ // 旧来源未完成的打开作废
   stopAppleWatch() // 切来源先停 Apple 后台识别
+  if (!popoutActive.value) endCameraSession() // 切来源结束本次打开统计；独立窗预览中不结束，关窗回主窗继续计
   if (running.value) stopStream() // 切来源先停旧来源画面，不留错来源预览
+  // 切来源必须复位忙碌标志：否则旧来源打开未完成时 starting/requesting 卡 true，
+  // 「获取权限/开始预览」一直 disabled，看起来像按钮事件没绑定
+  starting.value = false; requesting.value = false; scanning.value = false
   syncSelection()
   if (checked.value) syncModel()
   error.value = ''
   status.value = CONNECT_HINT[category.value]
-  if (category.value === 'apple') { startAppleWatch(); startDiagnose() }
-  else { stopDiagnose(); diag.value = null }
+  if (category.value === 'apple') startAppleWatch()
+  else refreshDevices({ auto: true, keepStatus: true })
 }
 
 function stopStream(manual = false) {
+  stopNative()
   if (snapshotTimer) { clearInterval(snapshotTimer); snapshotTimer = null }
   if (recordDrawTimer) { clearInterval(recordDrawTimer); recordDrawTimer = null }
   networkMode.value = ''
@@ -693,15 +787,23 @@ async function forwardToPopout(cmd, label, payload) {
   } catch(e){ error.value=`发送到独立窗口失败：${e?.message||e}`; return false }
 }
 function stopPreview(){
-  if (popoutActive.value && !isPopout) { forwardToPopout('stop','停止'); return }
+  if (popoutActive.value && !isPopout) {
+    popoutStoppedByUser = true // 用户已停止：之后关独立窗不自动恢复预览
+    const stats = endCameraSession()
+    forwardToPopout('stop','停止')
+    status.value = `已停止预览。${statsText(stats)}`
+    return
+  }
   const wasWatching = appleWatching.value
+  const stats = endCameraSession()
   stopAppleWatch()
   stopStream(true)
-  if (wasWatching && category.value === 'apple') status.value = '已停止预览。'
+  status.value = `已停止预览。${statsText(stats)}`
+  if (wasWatching && category.value === 'apple' && !stats) status.value = '已停止预览。'
 }
 
 async function start() {
-  if (popoutActive.value && !isPopout) { await forwardToPopout('start','开始预览'); return }
+  if (popoutActive.value && !isPopout) { popoutStoppedByUser = false; await forwardToPopout('start','开始预览'); return }
   if (starting.value) { status.value = '正在打开摄像头，请稍等…'; return }
   if (requesting.value) { status.value = '正在请求权限，请先在系统弹窗中点「允许」。'; return }
   error.value = ''
@@ -729,11 +831,13 @@ async function toggleFullscreen() {
   try {
     if (window.api?.toggleFullscreen) {
       const r = await window.api.toggleFullscreen()
-      if (r?.ok) { isFullscreen.value = !!r.fullscreen; return }
-      throw new Error(r?.error || '主进程未响应')
+      if (r?.ok) { isFullscreen.value = !!r.fullscreen; error.value=''; return }
+      throw new Error(r?.error || '主进程未响应（旧进程未退出？Cmd+Q 退出后重开）')
     }
     if (document.fullscreenElement) { await document.exitFullscreen(); return }
-    await document.documentElement.requestFullscreen()
+    const el = stageEl.value || document.documentElement
+    await el.requestFullscreen()
+    isFullscreen.value = true
   } catch (e) {
     error.value = `全屏预览失败：${e?.message || e}`
   }
@@ -741,12 +845,58 @@ async function toggleFullscreen() {
 function onFullscreenChange() { isFullscreen.value = !!document.fullscreenElement }
 
 async function popoutPreview() {
+  if (popoutActive.value) { // 已拖出：只唤回独立窗，不重复停主窗流、不覆盖恢复信息
+    try { await window.api?.popout?.({ category: category.value }) } catch {}
+    status.value = '独立窗口已打开，画面在独立窗口里。'
+    return
+  }
   status.value = '正在把预览拖出到独立窗口…'
+  const wasRunning = running.value
+  const ret = { category: category.value, selectedId: selectedId.value, lanUrl: lanUrl.value }
   try {
     const r = await window.api?.popout?.({ category: category.value, mode: mode.value, mirror: mirror.value, circleSize: circleSize.value, lanUrl: lanUrl.value })
-    if (r?.ok) { popoutActive.value = true; stopAppleWatch(); stopStream(); status.value = '预览已移到独立窗口。关闭独立窗口后，回到这里点「开始预览」可重新打开。'; syncModel() }
-    else { error.value = '独立窗口打开失败：' + (r?.error || '接口未加载，请重启 App') }
+    if (r?.ok) {
+      popoutActive.value = true; popoutWasRunning = wasRunning; popoutStoppedByUser = false; popoutReturn = ret
+      stopAppleWatch(); stopStream() // 主窗停流把摄像头让给独立窗；打开相机计时不清零，独立窗继续计
+      status.value = '预览已移到独立窗口。关闭独立窗口后主窗口自动恢复预览，打开相机计时继续。'; syncModel()
+    }
+    else { error.value = '独立窗口打开失败：' + (r?.error || `接口未加载（api=${window.api ? Object.keys(window.api).join(',') : '无'}），请 Cmd+Q 完全退出后重开，不要只关窗口`) }
   } catch (e) { error.value = `独立窗口打开失败：${e?.message || e}` }
+}
+// 关独立窗（包括全屏时关窗）后自动把预览恢复回主窗：此前只刷新设备不重新打开，
+// 主窗停掉的流没人接回来，表现为原预览窗口无画面、相机直接中断。
+// 独立窗刚关时设备可能还没释放，间隔重试几次；Apple 走后台识别自动打开。
+async function resumeAfterPopoutClosed(wasRunning, wasRecording) {
+  if (!wasRunning || popoutStoppedByUser) {
+    status.value = popoutStoppedByUser ? status.value : '独立窗口已关闭。'
+    refreshDevices({ auto: true })
+    return
+  }
+  if (popoutReturn) {
+    category.value = popoutReturn.category
+    if (popoutReturn.selectedId) selectedId.value = popoutReturn.selectedId
+    lanUrl.value = popoutReturn.lanUrl || lanUrl.value
+  }
+  resumingFromPopout = true
+  error.value = ''
+  status.value = '独立窗口已关闭，正在恢复主窗口预览…'
+  try {
+    for (let attempt = 0; attempt < 6 && !running.value; attempt++) {
+      await new Promise(r => setTimeout(r, attempt === 0 ? 350 : 700))
+      if (category.value === 'apple') { appleAutoOpen.value = true; startAppleWatch(); await pollApple() }
+      else await openByCategory()
+    }
+  } finally { resumingFromPopout = false }
+  if (running.value) {
+    beginCameraSession(cameraSeconds.value)
+    status.value = `独立窗口已关闭，主窗口预览已恢复。打开相机已计时 ${formatDuration(cameraSeconds.value)}${wasRecording ? '；独立窗口里的录制已结束并统计' : ''}。`
+  } else if (category.value === 'apple' && appleWatching.value) {
+    status.value = '独立窗口已关闭，正在等 iPhone 互联摄像头重新出现，识别到自动恢复预览；打开相机计时继续。'
+  } else {
+    const stats = endCameraSession()
+    status.value = `独立窗口已关闭，主窗口预览恢复失败，原因见上一行；点「开始预览」重试。${statsText(stats)}`
+    if (!error.value) error.value = '主窗口预览恢复失败：摄像头可能还没释放或已断开，稍等再点「开始预览」。'
+  }
 }
 function toggleRecord() {
   if (popoutActive.value && !isPopout) { forwardToPopout('record', popoutRecording.value ? '停止录制' : '开始录制'); return }
@@ -771,6 +921,10 @@ function toggleRecord() {
   recorder = new MediaRecorder(recordStream, mime ? { mimeType: mime } : undefined)
   recorder.ondataavailable = e => { if (e.data.size) recordChunks.push(e.data) }
   recorder.onstop = () => {
+    if (recordStartedAt) recordSeconds.value = Math.max(recordSeconds.value, Math.floor((Date.now() - recordStartedAt) / 1000))
+    recordStartedAt = 0
+    lastRecordSeconds.value = recordSeconds.value
+    totalRecordSeconds.value += recordSeconds.value
     recording.value = false
     if (recordDrawTimer) { clearInterval(recordDrawTimer); recordDrawTimer = null }
     if (recordTimer) { clearInterval(recordTimer); recordTimer = null }
@@ -778,28 +932,32 @@ function toggleRecord() {
     const ext = type.includes('mp4') ? 'mp4' : 'webm'
     const blob = new Blob(recordChunks, { type })
     recordChunks = []
-    if (!blob.size) return
+    if (!blob.size) { status.value = `录制没有数据，未保存。本次录制 ${formatDuration(lastRecordSeconds.value)}。`; return }
     const a = document.createElement('a')
     a.href = URL.createObjectURL(blob)
     a.download = `摄像头录制-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.${ext}`
     a.click()
     setTimeout(() => URL.revokeObjectURL(a.href), 10000)
-    status.value = `录制已保存为 ${ext.toUpperCase()}。`
+    status.value = cameraSessionActive
+      ? `录制已保存为 ${ext.toUpperCase()}，本次录制 ${formatDuration(lastRecordSeconds.value)}，打开相机已计时 ${formatDuration(cameraElapsed())}。`
+      : `录制已保存为 ${ext.toUpperCase()}。已停止预览。打开相机 ${formatDuration(cameraSeconds.value)}，录制共 ${formatDuration(totalRecordSeconds.value)}。`
   }
   recorder.start(1000)
   recording.value = true
   recordSeconds.value = 0
-  recordTimer = setInterval(() => recordSeconds.value++, 1000)
+  recordStartedAt = Date.now()
+  if (recordTimer) clearInterval(recordTimer)
+  recordTimer = setInterval(() => { recordSeconds.value = Math.floor((Date.now() - recordStartedAt) / 1000) }, 500)
   status.value = '录制中…'
 }
 
 function snapshot() {
   if (popoutActive.value && !isPopout) { forwardToPopout('snapshot','截图保存 PNG'); return }
   if (!running.value) { error.value = '还没有预览画面：先点「开始预览」，再截图。'; status.value = error.value; return }
-  const v = networkMode.value === 'img' ? lanImgEl.value : videoEl.value
+  const v = nativeRunning.value ? document.querySelector('.frame img, .circle img') : (networkMode.value === 'img' ? lanImgEl.value : videoEl.value)
   if (!v) { error.value = '还没有预览画面：先点「开始预览」，再截图。'; status.value = error.value; return }
-  const srcW = networkMode.value === 'img' ? v.naturalWidth : v.videoWidth
-  const srcH = networkMode.value === 'img' ? v.naturalHeight : v.videoHeight
+  const srcW = (nativeRunning.value || networkMode.value === 'img') ? v.naturalWidth : v.videoWidth
+  const srcH = (nativeRunning.value || networkMode.value === 'img') ? v.naturalHeight : v.videoHeight
   if (!srcW || !srcH) { error.value = '画面还没出来，等预览显示后再截图。'; status.value = error.value; return }
   const c = document.createElement('canvas')
   if (mode.value === 'circle') {
@@ -834,7 +992,10 @@ watch([mode, mirror, circleSize], () => {
   }
 })
 // 切换普通/圆形模式时 <video> 元素会重建，把同一条流重新挂上去，帧率统计也重绑
-watch([running, recording], () => { if (isPopout) window.api?.reportPopoutState?.({ running: running.value, recording: recording.value }) })
+watch(running, (on) => { if (on) beginCameraSession() })
+watch([running, recording, recordSeconds, cameraSeconds], () => {
+  if (isPopout) window.api?.reportPopoutState?.({ running: running.value, recording: recording.value, recordSeconds: recordSeconds.value, cameraSeconds: cameraSeconds.value })
+})
 watch(mode, async () => {
   if (!stream && !networkMode.value) return
   if (networkMode.value) { await nextTick(); return } // img/video src 由模板绑定，重建后自动恢复
@@ -850,15 +1011,40 @@ watch(mode, async () => {
 })
 function onDeviceChange() { if (category.value === 'apple') pollApple(); else refreshDevices({ auto: true }) }
 onMounted(async () => {
-  window.api?.onPopoutClosed?.(() => { popoutActive.value=false; popoutRunning.value=false; popoutRecording.value=false; status.value = '独立窗口已关闭，点「开始预览」重新打开摄像头。'; refreshDevices({ auto: true }) })
-  window.api?.onPopoutState?.((st) => { popoutRunning.value=!!st?.running; popoutRecording.value=!!st?.recording })
+  dbg('api接口', { hasApi: !!window.api, apiVersion: window.api?.apiVersion || 0, keys: window.api ? Object.keys(window.api) : [] })
+  window.api?.onPopoutClosed?.(() => {
+    const wasRunning = popoutRunning.value || popoutWasRunning
+    const wasRecording = popoutRecording.value
+    if (wasRecording) { // 关窗时还在录：按最后回报秒数计入总时长，不丢统计
+      lastRecordSeconds.value = popoutRecordSeconds.value
+      totalRecordSeconds.value += popoutRecordSeconds.value
+    }
+    popoutActive.value = false; popoutRunning.value = false; popoutRecording.value = false
+    resumeAfterPopoutClosed(wasRunning, wasRecording)
+  })
+  window.api?.onPopoutState?.((st) => {
+    const wasRecording = popoutRecording.value
+    popoutRunning.value = !!st?.running
+    popoutRecording.value = !!st?.recording
+    if (typeof st?.recordSeconds === 'number') popoutRecordSeconds.value = st.recordSeconds
+    if (popoutRunning.value && !popoutStoppedByUser) beginCameraSession(cameraSessionActive ? 0 : (st?.cameraSeconds || 0))
+    if (wasRecording && !popoutRecording.value) { // 独立窗录制结束：计入本次打开总时长
+      lastRecordSeconds.value = popoutRecordSeconds.value
+      totalRecordSeconds.value += popoutRecordSeconds.value
+      if (!cameraSessionActive && cameraSeconds.value > 0) {
+        status.value = `已停止预览。打开相机 ${formatDuration(cameraSeconds.value)}，录制共 ${formatDuration(totalRecordSeconds.value)}。`
+      }
+    }
+  })
   if (isPopout) window.api?.onPopoutControl?.((cmd, payload) => {
     if (cmd==='start') start()
-    else if (cmd==='stop') stopStream(true)
+    else if (cmd==='stop') { endCameraSession(); stopAppleWatch(); stopStream(true) }
     else if (cmd==='record') toggleRecord()
     else if (cmd==='snapshot') snapshot()
     else if (cmd==='display' && payload) { mode.value = payload.mode === 'circle' ? 'circle' : 'normal'; mirror.value = !!payload.mirror; if (payload.circleSize) circleSize.value = payload.circleSize }
   })
+  window.api?.onNativeFrame?.(f => { nativeFrame.value = f.data; nativeFrameCount++; if (actual.value && f.w) { actual.value.width = f.w; actual.value.height = f.h } })
+  window.api?.onNativeExit?.(t => { if (nativeRunning.value) { const stats = endCameraSession(); nativeRunning.value=false; running.value=false; status.value = `iPhone 互联摄像头已断开${t?.error ? '：'+t.error : ''}。${statsText(stats)}`; startAppleWatch() } })
   document.addEventListener('fullscreenchange', onFullscreenChange)
   window.api?.onFullscreenChange?.(on => { isFullscreen.value = !!on })
   navigator.mediaDevices?.addEventListener?.('devicechange', onDeviceChange)
@@ -879,7 +1065,6 @@ onMounted(async () => {
   }
   syncModel()
   if (!isPopout && category.value === 'apple' && permissionState.value !== 'denied' && permissionState.value !== 'restricted') startAppleWatch()
-  if (!isPopout && category.value === 'apple') startDiagnose()
   if (isPopout) { if (category.value === 'monitor' && lanUrl.value.trim()) { await connectLan() } else { await requestPermission(); if (!running.value) await start() } return }
   if (permissionState.value === 'denied' || permissionState.value === 'restricted') {
     error.value = DENIED_TEXT
@@ -893,10 +1078,11 @@ onMounted(async () => {
   }
 })
 onBeforeUnmount(() => {
+  if (cameraTimer) { clearInterval(cameraTimer); cameraTimer = null }
+  if (recordTimer) { clearInterval(recordTimer); recordTimer = null }
   document.removeEventListener('fullscreenchange', onFullscreenChange)
   navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange)
   stopAppleWatch()
-  stopDiagnose()
   stopStream()
 })
 </script>
@@ -904,14 +1090,16 @@ onBeforeUnmount(() => {
 <template>
   <div v-if="isPopout" class="popout" :class="{ 'is-fullscreen': isFullscreen }">
     <div v-if="mode === 'normal'" class="frame pop-frame">
-      <img v-if="networkMode === 'img'" ref="lanImgEl" class="lan-img" :src="networkUrl" :style="{ transform: mirror ? 'scaleX(-1)' : 'none' }" @load="onLanImgLoad" @error="onLanImgError" />
+      <img v-if="nativeRunning && nativeFrame" class="lan-img" :src="nativeFrame" :style="{ transform: mirror ? 'scaleX(-1)' : 'none' }" />
+      <img v-else-if="networkMode === 'img'" ref="lanImgEl" class="lan-img" :src="networkUrl" :style="{ transform: mirror ? 'scaleX(-1)' : 'none' }" @load="onLanImgLoad" @error="onLanImgError" />
       <video v-else ref="videoEl" autoplay playsinline muted :style="{ transform: mirror ? 'scaleX(-1)' : 'none' }" @loadedmetadata="onLanVideoMeta"></video>
       <p v-if="!running" class="placeholder">未预览</p>
       <button type="button" class="fs-btn" title="全屏预览" @click.stop="toggleFullscreen"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H3v5M16 3h5v5M8 21H3v-5M16 21h5v-5"/></svg></button>
     </div>
     <div v-else class="circle-wrap pop-frame">
       <div class="circle" :style="{ width: circleSize + 'px', height: circleSize + 'px' }">
-        <img v-if="networkMode === 'img'" ref="lanImgEl" class="lan-img" :src="networkUrl" :style="{ transform: mirror ? 'scaleX(-1)' : 'none' }" @load="onLanImgLoad" @error="onLanImgError" />
+        <img v-if="nativeRunning && nativeFrame" class="lan-img" :src="nativeFrame" :style="{ transform: mirror ? 'scaleX(-1)' : 'none' }" />
+      <img v-else-if="networkMode === 'img'" ref="lanImgEl" class="lan-img" :src="networkUrl" :style="{ transform: mirror ? 'scaleX(-1)' : 'none' }" @load="onLanImgLoad" @error="onLanImgError" />
       <video v-else ref="videoEl" autoplay playsinline muted :style="{ transform: mirror ? 'scaleX(-1)' : 'none' }" @loadedmetadata="onLanVideoMeta"></video>
       </div>
       <p v-if="!running" class="placeholder">未预览</p>
@@ -944,7 +1132,7 @@ onBeforeUnmount(() => {
       <button class="btn primary" :disabled="requesting" @click="requestPermission">{{ requesting ? '请求中…' : '获取权限' }}</button>
       <button class="btn" :disabled="starting || requesting" @click="start">{{ starting ? '打开中…' : '开始预览' }}</button>
       <button class="btn" :disabled="!running && !popoutRunning && !appleWatching" @click="stopPreview">停止</button>
-      <button class="btn" :class="{ primary: recording || popoutRecording }" :disabled="!running && !recording && !popoutRunning && !popoutRecording" @click="toggleRecord">{{ recording ? `停止录制 ${recordSeconds}s` : (popoutRecording ? '停止录制' : '开始录制视频') }}</button>
+      <button class="btn" :class="{ primary: recording || popoutRecording }" :disabled="!running && !recording && !popoutRunning && !popoutRecording" @click="toggleRecord">{{ recording ? `停止录制 ${formatDuration(recordSeconds)}` : (popoutRecording ? `停止录制 ${formatDuration(popoutRecordSeconds)}` : '开始录制视频') }}</button>
       <button class="btn" :disabled="!running && !popoutRunning" @click="snapshot">截图保存 PNG</button>
     </div>
 
@@ -959,34 +1147,38 @@ onBeforeUnmount(() => {
 
     <input class="request-log" readonly :value="requestLog" />
 
-    <!-- Apple 来源连接诊断：绿/红/黄点 + 蓝牙/连续互通宣告状态，一眼看出「连没连上」 -->
-    <div v-if="category === 'apple'" class="diag">
-      <div class="diag-head">
-        <span class="diag-title">iPhone 连续互通连接诊断</span>
-        <button type="button" class="btn small" :disabled="diagLoading" @click="runDiagnose">{{ diagLoading ? '检测中…' : '重新检测' }}</button>
-      </div>
-      <div class="diag-grid">
-        <div class="diag-item">
-          <span class="dot" :class="diag ? (diag.bluetooth === 'on' ? 'green' : 'red') : 'gray'"></span>
-          <span>Mac 蓝牙：{{ !diag ? '检测中' : (diag.bluetooth === 'on' ? '已开启' : (diag.bluetooth || '未开启')) }}</span>
-        </div>
-        <div class="diag-item">
-          <span class="dot" :class="diag ? (diag.blePeer ? 'green' : 'yellow') : 'gray'"></span>
-          <span>iPhone 蓝牙配对：{{ !diag ? '检测中' : (diag.blePeer ? '已连接' : '未检测到') }}</span>
-        </div>
-        <div class="diag-item">
-          <span class="dot" :class="diag ? (diag.camera ? 'green' : 'red') : 'gray'"></span>
-          <span>系统宣告摄像头：{{ !diag ? '检测中' : (diag.camera ? '已宣告' : '未宣告') }}</span>
-        </div>
-        <div class="diag-item">
-          <span class="dot" :class="permissionState === 'granted' ? 'green' : (permissionState === 'denied' || permissionState === 'restricted' ? 'red' : 'yellow')"></span>
-          <span>本 App 摄像头权限：{{ permissionLabel() }}</span>
+    <div v-if="category === 'apple'" class="connect-feedback">
+      <div v-if="nativeConnected" class="conn-ok">
+        <span class="conn-dot"></span>
+        <div class="conn-txt">
+          <strong>✅ iPhone 已连接成功</strong>
+          <span class="conn-sub">设备：{{ nativeConnected.label }}　·　型号：{{ nativeConnected.modelID || '未知' }}　·　唯一标识：{{ nativeConnected.uniqueID }}</span>
         </div>
       </div>
-      <p v-if="diag" class="diag-hint">{{ diag.hint }}</p>
+      <div v-else class="conn-wait">
+        <span class="conn-dot gray"></span>
+        <div class="conn-txt">
+          <strong>等待 iPhone 连接…</strong>
+          <span class="conn-sub">请把 iPhone 横放 + 锁屏 + 后置朝上并靠近 Mac，系统宣告后这里会变成绿色。</span>
+        </div>
+      </div>
+
+      <label v-if="nativeDevices.length" class="native-select">
+        <span class="native-select-label">手动选择摄像头（{{ nativeDevices.length }} 台）</span>
+        <select v-model="selectedNativeId" class="sel native-sel" @change="selectNativeDevice(selectedNativeId)">
+          <option value="" disabled>— 选择要使用的摄像头 —</option>
+          <option v-for="d in nativeDevices" :key="d.uniqueID" :value="d.uniqueID">
+            {{ d.isContinuity ? '📱' : '📷' }} {{ d.label }}{{ d.modelID ? '（' + d.modelID + '）' : '' }}{{ d.isContinuity ? '　[连续互通]' : '' }}
+          </option>
+        </select>
+      </label>
     </div>
 
     <p class="status-line">{{ status }}</p>
+    <div v-if="debugOn && category === 'apple'" class="debug-panel">
+      <div class="debug-head"><span>Debug 变量（每秒一轮，落盘 debug.log）</span><button @click="debugLines = []">清空</button><button @click="debugOn = false">关 debug</button></div>
+      <pre class="debug-pre">{{ debugLines.join('\n') || '等待第一轮枚举…' }}</pre>
+    </div>
     <p v-if="error && error !== status" class="err">{{ error }}</p>
 
     <div class="stage" ref="stageEl" :class="{ 'window-mode': windowMode, 'is-fullscreen': isFullscreen }">
@@ -998,7 +1190,8 @@ onBeforeUnmount(() => {
         </span>
       </div>
       <div v-if="mode === 'normal'" class="frame">
-        <img v-if="networkMode === 'img'" ref="lanImgEl" class="lan-img" :src="networkUrl" :style="{ transform: mirror ? 'scaleX(-1)' : 'none' }" @load="onLanImgLoad" @error="onLanImgError" />
+        <img v-if="nativeRunning && nativeFrame" class="lan-img" :src="nativeFrame" :style="{ transform: mirror ? 'scaleX(-1)' : 'none' }" />
+        <img v-else-if="networkMode === 'img'" ref="lanImgEl" class="lan-img" :src="networkUrl" :style="{ transform: mirror ? 'scaleX(-1)' : 'none' }" @load="onLanImgLoad" @error="onLanImgError" />
         <video v-else ref="videoEl" autoplay playsinline muted
           :style="{ transform: mirror ? 'scaleX(-1)' : 'none' }" @loadedmetadata="onLanVideoMeta"></video>
         <p v-if="!running" class="placeholder">未预览</p>
@@ -1006,7 +1199,8 @@ onBeforeUnmount(() => {
       </div>
       <div v-else class="circle-wrap">
         <div class="circle" :style="{ width: circleSize + 'px', height: circleSize + 'px' }">
-          <img v-if="networkMode === 'img'" ref="lanImgEl" class="lan-img" :src="networkUrl" :style="{ transform: mirror ? 'scaleX(-1)' : 'none' }" @load="onLanImgLoad" @error="onLanImgError" />
+          <img v-if="nativeRunning && nativeFrame" class="lan-img" :src="nativeFrame" :style="{ transform: mirror ? 'scaleX(-1)' : 'none' }" />
+          <img v-else-if="networkMode === 'img'" ref="lanImgEl" class="lan-img" :src="networkUrl" :style="{ transform: mirror ? 'scaleX(-1)' : 'none' }" @load="onLanImgLoad" @error="onLanImgError" />
           <video v-else ref="videoEl" autoplay playsinline muted
             :style="{ transform: mirror ? 'scaleX(-1)' : 'none' }" @loadedmetadata="onLanVideoMeta"></video>
         </div>
@@ -1017,6 +1211,8 @@ onBeforeUnmount(() => {
       <div v-if="!isFullscreen" class="stats">
         <label>实际分辨率 <input readonly :value="actual ? `${actual.width} × ${actual.height}` : ''" /></label>
         <label>实际帧率 <input readonly :value="running && networkMode !== 'img' ? `${measuredFps} fps` : ''" /></label>
+        <label>打开相机时长 <input readonly :value="cameraSeconds || running || popoutRunning ? formatDuration(cameraSeconds) : ''" /></label>
+        <label>录制时长 <input readonly :value="displayRecordSeconds() || recording || popoutRecording ? formatDuration(displayRecordSeconds()) : ''" /></label>
       </div>
 
       <div v-if="!isFullscreen" class="bar mode-bar">
@@ -1105,17 +1301,23 @@ h1{font-size:20px;margin:0 0 12px} h2{font-size:15px;margin:0}
 .lan-input{flex:1;margin:0}
 .lan-candidates{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
 .status-line{margin:0 0 10px;font-size:14px;line-height:1.6;color:#334155}
-.diag{margin:10px 0;padding:12px 14px;background:#fff;border:1px solid #e2e8f0;border-radius:12px}
-.diag-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
-.diag-title{font-size:14px;font-weight:600;color:#111}
-.diag-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px 16px}
-.diag-item{display:flex;align-items:center;gap:8px;font-size:13px;color:#334155}
-.diag-hint{margin:10px 0 0;font-size:13px;line-height:1.6;color:#475569;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px}
-.dot{width:10px;height:10px;border-radius:50%;flex:none;display:inline-block}
-.dot.green{background:#16a34a}
-.dot.red{background:#dc2626}
-.dot.yellow{background:#f59e0b}
-.dot.gray{background:#cbd5e1}
+/* 连接回执 + 手动选相机 */
+.connect-feedback{margin:0 0 10px;display:flex;flex-direction:column;gap:8px}
+.conn-ok,.conn-wait{display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border-radius:10px;border:1px solid}
+.conn-ok{background:#ecfdf5;border-color:#6ee7b7}
+.conn-wait{background:#f8fafc;border-color:#e2e8f0}
+.conn-dot{width:10px;height:10px;border-radius:50%;margin-top:4px;flex-shrink:0;background:#22c55e;box-shadow:0 0 0 4px rgba(34,197,94,.18)}
+.conn-dot.gray{background:#cbd5e1;box-shadow:none}
+.conn-txt{display:flex;flex-direction:column;gap:2px}
+.conn-txt strong{font-size:14px;color:#111827}
+.conn-sub{font-size:12px;color:#475569;line-height:1.5}
+.native-select{display:flex;flex-direction:column;gap:4px}
+.native-select-label{font-size:12px;color:#475569}
+.native-sel{width:100%;max-width:520px;font-size:13px}
 .frame .lan-img,.circle .lan-img{width:100%;height:100%;object-fit:cover;pointer-events:none}
 .stage.is-fullscreen .frame .lan-img,.popout.is-fullscreen .frame .lan-img{width:100%;height:100%;object-fit:cover}
+.debug-panel{margin:8px 0;border:1px solid #cbd5e1;border-radius:10px;background:#0f172a;color:#e2e8f0;padding:8px 10px}
+.debug-head{display:flex;gap:8px;align-items:center;font-size:12px;margin-bottom:6px}
+.debug-head span{flex:1}
+.debug-pre{margin:0;max-height:220px;overflow:auto;font-size:11px;line-height:1.5;white-space:pre-wrap;word-break:break-all}
 </style>

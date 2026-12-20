@@ -6,20 +6,48 @@ const { app, BrowserWindow, ipcMain, session, systemPreferences, screen } = requ
 const path = require('path')
 const net = require('net')
 const os = require('os')
-const { execFile } = require('child_process')
+const fs = require('fs')
+const { spawn, execFile } = require('child_process')
 let win
+let quitting = false
 let popoutWin = null
 let prevBounds = null // 窗口模式前的窗口位置/大小，退出时恢复
 
+// 界面热更新：优先加载桌面源码 renderer-dist，改界面同步构建产物后自动刷新，不用打包；主进程改动仍需打包且必须 Cmd+Q 退出旧进程再打开（只 open 会唤回旧进程，新 main/preload 不生效）
+const os2 = require('os')
+const extDist = process.env.CAMERA_RENDERER || path.join(os2.homedir(), 'Desktop', 'camera-check', 'renderer-dist', 'index.html')
+const bundledDist = path.join(__dirname, 'renderer-dist', 'index.html')
+function distFile() {
+  try {
+    if (fs.existsSync(extDist) && (!fs.existsSync(bundledDist) || fs.statSync(extDist).mtimeMs >= fs.statSync(bundledDist).mtimeMs - 2000)) return extDist
+  } catch {}
+  return bundledDist
+}
+let hotTimer = null, hotSig = ''
+function watchHot() {
+  const sig = () => { try { const st = fs.statSync(extDist); return st.mtimeMs + ':' + st.size } catch { return '' } }
+  hotSig = sig()
+  const check = () => { const v = sig(); if (!v || v === hotSig) return; hotSig = v; clearTimeout(hotTimer);
+    hotTimer = setTimeout(() => { for (const w of BrowserWindow.getAllWindows()) if (!w.isDestroyed()) w.webContents.reload() }, 600) }
+  try { fs.watch(path.dirname(extDist), check) } catch {}
+  setInterval(check, 2000)
+}
+function preloadFile() {
+  const ext = path.join(os2.homedir(), 'Desktop', 'camera-check', 'preload.js')
+  try { if (fs.existsSync(ext)) return ext } catch {}
+  return path.join(__dirname, 'preload.js')
+}
 function createWindow() {
+  if (win && !win.isDestroyed()) { if (win.isMinimized()) win.restore(); win.show(); win.focus(); return win }
   win = new BrowserWindow({
     width: 980, height: 820, backgroundColor: '#f8fafc', fullscreenable: true,
     webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
+      preload: preloadFile(),
       contextIsolation: true, nodeIntegration: false
     }
   })
-  win.loadFile(path.join(__dirname, 'dist/index.html'))
+  win.loadFile(distFile())
+  win.on('closed', () => { win = null })
   // 原生全屏进/出（含 Esc 退出）通知渲染层同步全屏图标
   win.on('enter-full-screen', () => win.webContents.send('window:fullscreen-change', true))
   win.on('leave-full-screen', () => win.webContents.send('window:fullscreen-change', false))
@@ -35,11 +63,12 @@ app.whenReady().then(async () => {
   session.defaultSession.setPermissionCheckHandler((_wc, permission) =>
     permission === 'media' || permission === 'mediaKeySystem')
   createWindow()
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow()
-  })
+  watchHot()
+  // 点 X 只关窗口不退出（内核/后台识别保留），点 Dock 图标重开窗口
+  app.on('before-quit', () => { quitting = true })
+  app.on('activate', () => { if (!quitting) createWindow() })
 })
-app.on('window-all-closed', () => app.quit())
+app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() }) // macOS 点 X 不退出，Dock 点击 activate 重开
 
 // 「请求权限」按钮触发：macOS 弹系统授权框。必须把结果回给渲染进程显示，
 // 不能只返回裸 boolean 让界面猜：granted=false 且 status=denied 时系统不会再弹窗，
@@ -73,52 +102,6 @@ ipcMain.handle('camera:permission', () => {
   return { status: 'unknown', platform: process.platform }
 })
 
-// Apple 来源连接诊断：读系统蓝牙/连续互通相机宣告状态，帮用户判断「连没连上」。
-// 只读不弹窗，返回可展示的字段；非 macOS 返回 unsupported。
-ipcMain.handle('camera:continuity-diagnose', async () => {
-  if (process.platform !== 'darwin') return { ok: false, platform: process.platform, reason: 'unsupported' }
-  const diag = { ok: true, platform: 'darwin', bluetooth: null, blePeer: null, wifi: null, camera: null, hint: '' }
-  const run = (cmd, args, timeout = 8000) => new Promise(resolve => {
-    execFile(cmd, args, { timeout, maxBuffer: 1024 * 1024 }, (err, stdout) => resolve(err ? null : String(stdout || '')))
-  })
-  // 蓝牙：controller State 是否 On，以及有没有一个 BLE 的 Apple 设备（通常是 iPhone 的 hpp 通道）
-  try {
-    const bt = await run('/usr/sbin/system_profiler', ['SPBluetoothDataType'])
-    if (bt) {
-      const stateMatch = bt.match(/State:\s*(\w+)/)
-      diag.bluetooth = stateMatch ? stateMatch[1].toLowerCase() : 'unknown'
-      // 有 BLE 服务且 Vendor 是 Apple（0x004C）的设备，视为可能连上的 iPhone
-      const hasBleApple = /Services:\s*[^<]*<\s*[^>]*BLE/i.test(bt) && /Vendor ID:\s*0x004C/i.test(bt)
-      diag.blePeer = hasBleApple
-    }
-  } catch { /* 蓝牙读不到不致命 */ }
-  // Wi-Fi：当前是否连了网络
-  try {
-    const wifi = await run('/usr/sbin/system_profiler', ['SPAirPortDataType'])
-    if (wifi) {
-      const net = wifi.match(/Current Network Information:[\s\S]*?Network Type:\s*(\w+)/)
-      diag.wifi = net ? true : null
-      if (!diag.wifi && /PHY Mode:/.test(wifi)) diag.wifi = true
-    }
-  } catch { /* ignore */ }
-  // 摄像头：系统是否已宣告任何摄像头设备（连续互通相机宣告后这里会列出 iPhone）
-  try {
-    const cam = await run('/usr/sbin/system_profiler', ['SPCameraDataType'])
-    diag.camera = !!cam && /\S/.test(cam.trim())
-  } catch { /* ignore */ }
-  // 综合提示
-  if (!diag.bluetooth || diag.bluetooth !== 'on') {
-    diag.hint = '蓝牙没开或读不到：打开 Mac 蓝牙，且 iPhone 蓝牙也开。'
-  } else if (!diag.blePeer) {
-    diag.hint = '蓝牙已开，但没检测到 iPhone 的蓝牙连接：iPhone 靠近 Mac、两台设备同 Apple ID 且都开蓝牙/Wi-Fi。'
-  } else if (!diag.camera) {
-    diag.hint = '蓝牙已连上 iPhone，但系统还没宣告连续互通相机：检查 iPhone「设置→通用→隔空播放与连续互通→连续互通相机」开关、横放并锁屏，Mac 端「系统设置→通用→隔空投送与连续互通→连续互通相机」勾选，首次建议 USB 线连一次点「信任」。'
-  } else {
-    diag.hint = '系统已宣告摄像头：在 App 点「获取权限」后即可识别到 iPhone 并预览。'
-  }
-  return diag
-})
-
 // 窗口模式：应用窗口贴合屏幕工作区（workArea 已扣除顶部菜单栏和底部 Dock，不遮挡），退出恢复原 bounds
 ipcMain.handle('window:window-mode', (_e, on) => {
   if (!win || win.isDestroyed()) return { ok: false }
@@ -140,9 +123,9 @@ ipcMain.handle('window:popout', (_e, opts) => { const category = typeof opts ===
     popoutWin = new BrowserWindow({
       width: 760, height: 560, minWidth: 360, minHeight: 300, alwaysOnTop: true, fullscreenable: true,
       backgroundColor: '#f8fafc', title: '摄像头预览',
-      webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false }
+      webPreferences: { preload: preloadFile(), contextIsolation: true, nodeIntegration: false }
     })
-    popoutWin.loadFile(path.join(__dirname, 'dist/index.html'), { query: { popout: '1', category: String(category || 'apple'), mode, mirror, circleSize, lanUrl } })
+    popoutWin.loadFile(distFile(), { query: { popout: '1', category: String(category || 'apple'), mode, mirror, circleSize, lanUrl } })
     popoutWin.on('enter-full-screen', () => popoutWin.webContents.send('window:fullscreen-change', true))
     popoutWin.on('leave-full-screen', () => popoutWin.webContents.send('window:fullscreen-change', false))
     popoutWin.on('closed', () => {
@@ -222,3 +205,92 @@ ipcMain.handle('camera:scan-lan', async () => {
     return { ok: false, error: String(e && e.message ? e.message : e) }
   }
 })
+
+// debug 模式：渲染进程把每轮变量原样发来，追加落盘到 userData/debug.log，不覆盖
+ipcMain.handle('debug:log', (_e, line) => {
+  try { const f = path.join(app.getPath('userData'), 'debug.log'); fs.appendFileSync(f, String(line) + '\n'); return { ok: true, file: f } }
+  catch (e) { return { ok: false, error: String(e && e.message ? e.message : e) } }
+})
+
+// ===== 原生 AVFoundation 连续互通 helper =====
+// debug.log 实测：permissionState=granted 但 Chromium enumerateDevices raw=0，
+// 主 App+Plugin Helper 的 NSCameraUseContinuityCameraDeviceType 均已写入，
+// 仍枚举不到 iPhone —— Chromium 发现会话不含 continuityCamera 类型（已知 Chromium 问题）。
+// 按 Apple 手册改走原生 DiscoverySession([.continuityCamera,.external,.builtIn]) 枚举+取帧。
+function helperPath() {
+  const cands = [
+    process.resourcesPath && path.join(process.resourcesPath, 'native', 'continuity-helper'),
+    path.join(__dirname, 'native', 'continuity-helper'),
+    path.join(os2.homedir(), 'Desktop', 'camera-check', 'native', 'continuity-helper'),
+  ]
+  return cands.find(c => c && fs.existsSync(c)) || null
+}
+// 长驻 watch helper：DiscoverySession 一直活着等 iPhone 宣告。
+// 旧版每约 7 秒新起进程等 6 秒退出，会话反复拆建，iPhone 连连接提示都不出现
+// （debug 实测 connectedEvents=0）。watch 进程设备变化即输出一行 JSON 快照，
+// 这里缓存最新一行，native:list 直接返回，不再新起进程。
+let watchProc = null, watchBuf = '', watchLatest = null, watchWaiters = []
+function ensureWatch(bin) {
+  if (watchProc) return
+  watchBuf = ''; watchLatest = null
+  watchProc = spawn(bin, ['watch'])
+  watchProc.stdout.on('data', chunk => {
+    watchBuf += chunk
+    let nl
+    while ((nl = watchBuf.indexOf('\n')) >= 0) {
+      const line = watchBuf.slice(0, nl); watchBuf = watchBuf.slice(nl + 1)
+      try { watchLatest = { ...JSON.parse(line), bin } } catch { continue }
+      const waiters = watchWaiters; watchWaiters = []
+      waiters.forEach(w => w(watchLatest))
+    }
+  })
+  let errText = ''
+  watchProc.stderr.on('data', d => { errText += d })
+  watchProc.on('exit', code => {
+    watchProc = null
+    const fail = { ok: false, error: `watch helper 退出 code=${code} ${errText.trim()}`, devices: [] }
+    const waiters = watchWaiters; watchWaiters = []
+    waiters.forEach(w => w(fail))
+  })
+}
+ipcMain.handle('native:list', async () => {
+  if (process.platform !== 'darwin') return { ok: false, error: '原生连续互通只支持 macOS', devices: [] }
+  const bin = helperPath()
+  if (!bin) return { ok: false, error: '原生 helper 未编译：打包命令会先跑 scripts/build-native.sh', devices: [] }
+  ensureWatch(bin)
+  if (watchLatest) return watchLatest
+  // 首次等第一行快照（会话刚建，iPhone 宣告需要时间），最多等 8 秒
+  return new Promise(resolve => {
+    const timer = setTimeout(() => resolve(watchLatest || { ok: true, auth: '', optIn: true, waitedMs: 8000, connectedEvents: 0, defaultContinuity: '', devices: [], bin }), 8000)
+    watchWaiters.push(v => { clearTimeout(timer); resolve(v) })
+  })
+})
+app.on('before-quit', () => { if (watchProc) { try { watchProc.kill() } catch {} watchProc = null } })
+let nativeProc = null, nativeBuf = Buffer.alloc(0)
+function stopNative() { if (nativeProc) { try { nativeProc.kill() } catch {} nativeProc = null } nativeBuf = Buffer.alloc(0) }
+ipcMain.handle('native:start', (e, uniqueID) => {
+  const bin = helperPath()
+  if (!bin) return { ok: false, error: '原生 helper 未编译' }
+  stopNative()
+  nativeProc = spawn(bin, ['stream', String(uniqueID || '')])
+  const wc = e.sender
+  nativeProc.stdout.on('data', chunk => {
+    nativeBuf = Buffer.concat([nativeBuf, chunk])
+    for (;;) {
+      const nl = nativeBuf.indexOf(10); if (nl < 0) break
+      const head = nativeBuf.slice(0, nl).toString()
+      const m = head.match(/^FRAME (\d+) (\d+) (\d+)$/)
+      if (!m) { nativeBuf = nativeBuf.slice(nl + 1); continue }
+      const len = Number(m[1]); if (nativeBuf.length < nl + 1 + len) break
+      const jpeg = nativeBuf.slice(nl + 1, nl + 1 + len)
+      nativeBuf = nativeBuf.slice(nl + 1 + len)
+      if (!wc.isDestroyed()) wc.send('native:frame', { w: Number(m[2]), h: Number(m[3]), data: 'data:image/jpeg;base64,' + jpeg.toString('base64') })
+    }
+  })
+  let errText = ''
+  nativeProc.stderr.on('data', d => { errText += d; if (!wc.isDestroyed()) wc.send('native:log', String(d).trim()) })
+  nativeProc.on('exit', code => { nativeProc = null; if (!wc.isDestroyed()) wc.send('native:exit', { code, error: errText.trim() }) })
+  return { ok: true }
+})
+ipcMain.handle('native:stop', () => { stopNative(); return { ok: true } })
+app.on('before-quit', stopNative)

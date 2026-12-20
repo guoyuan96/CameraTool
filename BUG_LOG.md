@@ -44,18 +44,52 @@
 - 2026-12-20 补连续互通相机 Info.plist 键：查 package.json 的 build.mac.extendInfo 只有 NSCameraUsageDescription，缺 NSCameraUseContinuityCameraDeviceType。已补 `true`，打包后写入 App 的 Info.plist，声明使用连续互通相机设备类型；此前缺键可能是 iPhone 在旁边、FaceTime/Photo Booth 与本 App 都识别不到连续互通摄像头的原因之一（系统层是否宣告仍需真机重新打包后验证，不能只凭补键断定已修好）。
 - 2026-12-20 补键只补了主 App、漏了 Helper（本次纠正）：上一条只在 package.json 的 build.mac.extendInfo 加了 NSCameraUseContinuityCameraDeviceType。核对 electron-builder 源码（app-builder-lib/out/electron/electronMac.js）确认 extendInfo 只 Object.assign 到主 App 的 appPlist，Helper 的 plist 只改名字/包名/版本，不带这个键；而 Chromium 视频采集走 Helper（Plugin）进程，公开 A/B 实测（Obsidian/Electron）显示主 App + Helper 都缺键时连续互通相机枚举得到却零帧、补齐 Helper 后立刻有画面。修复：新增 build/after-pack.cjs 并在 package.json build.afterPack 挂上，打包后递归找 .app 内全部 Info.plist（主 App + 每个 Helper），缺键插入、false 改 true、写后逐个校验，日志打印写入个数；非 darwin 直接跳过。已用假 .app 结构实测：3 个 plist、改动 2 个（缺键插入 + false 改 true），二次运行改动 0（幂等）；node --check、package.json JSON 校验、vite build（10 modules）通过。未验证：Mac 真机重新打包后 Helper plist 是否带键、iPhone 是否出现；且用户已确认 Photo Booth 里也没有 iPhone，系统层宣告问题（连续互通相机开关/USB 信任/同 Apple ID）需另行排查，补键不保证单独解决。
 
-- 2026-12-20 Apple 来源读不到 iPhone 相机（本次排查修复）：用户报「选 Apple 产品读不到 iPhone 连续互通相机」。排查确认代码层核心 bug——enumerateOnly() 用 `inputs.filter(d => d.deviceId)` 把 deviceId 为空的设备直接丢弃，而 macOS 未授权摄像头权限时 enumerateDevices 对连续互通相机返回的占位项 label 与 deviceId 都为空，导致 iPhone 在未授权阶段根本进不了 pollApple/openByCategory 的识别流程，Apple 来源永远报「未识别到 iPhone」；classify() 依赖 label 非空、空 label 落到兜底 'usb'，与前者叠加让 iPhone 隐形。修复：①enumerateOnly 不再丢空 deviceId 的占位项，用稳定索引 `__empty_<i>` 兜底、type 设 ''（未授权不归入具体类别，openByCategory 的 unlabeled 探测仍能拿到它）；②videoConstraints 对 `__empty_` 占位符不设 exact（避免 OverconstrainedError），退化为无约束默认请求、靠返回 track 的真实 label/deviceId 判断；③appleOthersText 状态文案修正，无权限时不再误报「系统一个摄像头都没识别到」。vite build 通过（10 modules）。注意：实测 `system_profiler SPCameraDataType` 返回空，系统层当前并未宣告任何摄像头，代码修好后仍需先确认 iPhone 连续互通已在系统层建立（FaceTime/Photo Booth 能看到 iPhone），否则 App 仍无设备可读。真机需 Mac 重新打包验证。
+- 2026-12-21 iPhone 互联仍不出现：加 debug 模式逐轮打印变量，区分系统没枚举到（raw/list 无 apple）与权限/自动打开逻辑问题。
 
-## 更新日志
-- 2026-12-20 19:52 排查「选 Apple 产品读不到 iPhone 相机」：定位 enumerateOnly 丢弃空 deviceId 占位项的代码 bug，修复 enumerateOnly/videoConstraints/状态文案，vite build 通过。
+- 2026-12-21 原生 AVFoundation 连续互通（debug 实测后）：debug.log 316 行全为 raw=0/list=[]/permissionState=granted/target=null，且打包 App 主 Info.plist 与 Helper (Plugin) Info.plist 均已有 NSCameraUseContinuityCameraDeviceType=true——不是 Vue 判断/权限问题，是 Chromium enumerateDevices 不枚举连续互通相机。按 Apple 手册新增 native/continuity-helper.swift：DiscoverySession deviceTypes=[.continuityCamera,.external,.builtInWideAngleCamera] 枚举（isContinuityCamera 判定），stream 模式 AVCaptureSession+VideoDataOutput 输出 JPEG 帧，主进程解析转发渲染层预览/截图。打包先跑 scripts/build-native.sh 用 swiftc 编译 helper 并经 extraResources 打进 App；无 swiftc 明确报错。界面热更新：优先加载 ~/Desktop/camera-check/dist，变化自动刷新（主进程改动仍需打包）。点 X 只关窗口不退出，Dock 点击 activate 重开。
 
-- 2026-12-20 Apple 来源仍读不到 iPhone（真根因：设备名是「hpp的相机」）：用户反馈昨晚能连（先有线读到后置，拔线后无线也能连），今天连不上。排查发现系统其实已通过无线宣告了连续互通相机，但设备显示名是 `"hpp"的相机`（hpp 是 iPhone 的蓝牙广播名，无线连接时系统拿蓝牙设备名当相机名，Model ID 实为 iPhone18,2）。classify() 正则只认 iphone/ipad/mac/continuity/连续互通/facetime，`"hpp"的相机` 一个都不匹配，落到兜底归成 'usb'，导致 Apple 来源的 pollApple/openByCategory 里 `find(d => d.type === 'apple')` 找不到它，界面误报「未识别到 iPhone」。修复：classify() 增加中文系统「xxx的相机」后缀识别（连续互通相机无线时蓝牙名可为任意名，不能只靠 iphone 关键字），正则 `/的相机/` 也归 apple。用 8 组设备名（hpp的相机/iPhone Camera/DJI/海康/USB 等）实测全部归类正确。另加连接诊断面板（camera:continuity-diagnose 读蓝牙/宣告/权限，界面绿红黄点展示）。vite build 通过，真机已确认系统宣告 hpp 相机、App 需点获取权限后预览。
+## 2026-12-21 点 X 不退出
+- macOS 点窗口 X 只关窗口、不退出 App，点 Dock 图标经 activate 重开/唤回窗口；真正退出走 Cmd+Q 或 Dock 右键退出。主进程改动，需重新打包一次后生效，界面热更新机制不变。
 
-## 更新日志
-- 2026-12-20 19:53 定位真根因：系统已无线宣告连续互通相机，但设备名是「"hpp"的相机」，classify 正则匹配不到 iphone 字样归成 usb；修复 classify 增加「的相机」后缀识别，实测 8 组设备名归类正确。
+## 2026-12-21 iPhone 连续互通仍无画面（debug.log 原生枚举为空）
+- 实测：debug.log 635 行，Chromium raw=0；原生 helper 每轮 `ok=true, auth=3（已授权）, devices=[]`。主 App Info.plist 的 NSCameraUseContinuityCameraDeviceType=true 在，helper 二进制也在 Resources/native/。
+- 根因一：helper 每秒新起进程、创建 DiscoverySession 后瞬间读 devices 就退出。连续互通发现是异步的，iPhone 需被蓝牙/Wi-Fi 唤醒后才宣告，瞬间读必然为空。改：保留 session 跑 RunLoop 最长等 6 秒（video+muxed 两会话、wasConnected 通知计数），找到连续互通设备立即返回；main.js 在途查询复用同一 Promise，界面每秒轮询不再打断发现。
+- 根因二：helper 是裸二进制、没有自己的 Info.plist，opt-in key 对它不可见。改：新增 native/Info.plist，build-native.sh 链接时 `-sectcreate __TEXT __info_plist` 嵌入，并 ad-hoc 签名带摄像头 entitlement。
+- debug 新增证据字段：optIn / bundleId / waitedMs / connectedEvents / defaultContinuity，下次看 debug.log 即可判定 opt-in 是否生效、等了多久、有没有连接事件。
+- 未验证：需在 Mac 打包后真机看 native枚举行。若 optIn=true、waitedMs≈6000、connectedEvents=0、devices 仍空，则是系统层 iPhone 未宣告（连续互通相机开关/USB 信任/同 Apple ID），代码层已无可改。
 
-- 2026-12-20 权限已授权仍报未识别到 iPhone（死锁修复）：诊断面板四项全绿（蓝牙/配对/宣告/授权），但 pollApple 仍报「未识别到 iPhone」，且 appleOthersText 说「系统当前没有识别到任何摄像头」。根因：Chromium 对 Continuity Camera 的已知行为——渲染进程没成功 getUserMedia 前，enumerateDevices() 不暴露连续互通相机（返回空），而 pollApple 的探测分支条件 `permissionState !== 'granted'` 在已授权时被跳过，形成死锁：权限 granted → 不探测 → enumerateDevices 空 → 永远报未识别。修复：pollApple 增加「已授权但枚举为空 → 主动 getUserMedia({video:true}) 唤醒连续互通相机，再重新枚举」分支（appleWakeTried 防重复），拉到 iPhone 直接 adoptStream 预览，拉到别的摄像头停掉后重新枚举找 iPhone。vite build 通过。
+## 2026-12-21 USB 2K 摄像头实际只有 640
+- 实测：USB 摄像头标称 2K，实际分辨率显示 640。
+- 根因：videoConstraints 只写 deviceId exact，不带 width/height；Chromium 无分辨率约束时按默认 640×480 协商，与设备能力无关。旧注释「不设期望分辨率、只报实际」正是坑：不请求最高档，实际就永远是默认档。
+- 修复：请求带 width/height ideal 3840×2160、不约束帧率；adoptStream 打开后 getCapabilities 核对上限并 applyConstraints 升到最高档（exact 失败退 ideal、再失败保留流并写 debug）。覆盖 openDevice 与未授权探测流直接 adopt 两条路径。
+- 未验证：真机 2K USB 摄像头重新开始预览后实际分辨率是否到 2560×1440（取决于设备/驱动模式表与 USB 带宽，USB2.0 口可能只给 2K 低帧率或降档），看实际分辨率框与 debug「分辨率能力」行。
+## 2026-12-21 独立窗口接口未加载/全屏无反应/切来源按钮失效
+- 实测：独立窗口报「接口未加载，请重启 App」，全屏点击没反应，切换摄像头来源后按钮像没绑定。桌面 App asar 268,861,240B，dist 内含 dmg/mac-arm64。
+- 根因：①vite 与 electron-builder 同用 dist 输出，files `dist/**` 把 builder 正在生成的 mac-arm64 .app 递归打进 asar，包膨胀且 preload/main 不可靠；②点 X 不退出、打包后 open 只唤回旧进程，新界面（热更新）跑在旧 main/preload 上，api.popout/toggleFullscreen 缺失；③切来源不复位 starting/requesting，旧打开未完成时按钮一直 disabled（事件没丢，是禁用态卡死），且旧流可能串台 adopt。
+- 修复：vite outDir=renderer-dist、builder directories.output=release、files=renderer-dist/**、主进程热更新/打包内路径改 renderer-dist、优先桌面源码 preload；切来源 openSeq 作废旧打开+复位忙碌标志+非 Apple 立即刷新枚举；全屏 fallback 预览区 requestFullscreen；失败文案带 api keys 与 Cmd+Q 提示；debug 记录 apiVersion/keys。
+- 验证：node --check main/preload、vite build 通过，产物含新文案。未验证：真机打包（release）后 Cmd+Q 重开，独立窗口/全屏/切来源按钮实测；asar 应回落到 MB 级。
 
-- 2026-12-20 识别不能靠设备名（用户指出）：用户指出 iPhone 名字是 HPP，不能把 HPP 当判断条件——换 iPad/iPad Air/iPad Pro/别的 iPhone 名字就变了，会识别不到。确认设计：连续互通相机的显示名永远是「"<设备名>"的相机」（中文系统）或「"<Device Name>" Camera」（英文系统），与设备具体名字无关，只看格式后缀。修正 classify：①中文「xxx的相机」后缀识别；②英文「带引号的 "..." Camera」识别（普通 USB 摄像头名如 Logitech BRIO 4K Stream Camera 不带引号，靠引号特征区分开避免误判）；③兜底 iphone/ipad/continuity/facetime。用 15 组用例（HPP/小郭/iPad Air/John's iPad/英文 Camera/DJI/Logitech/海康等）实测全部归类正确，含之前误判的 Logitech 英文摄像头名。
+## 2026-12-21 iPhone 无连接提示、流一秒中断
+- 现象：昨晚有线连接 iPhone 有 Mac 连接提示、视频流约一秒中断；今天 iPhone 连提示都没有。
+- debug.log 实测（00:26–00:32）：native枚举 optIn=true、auth=3、waitedMs≈6100、connectedEvents=0、defaultContinuity=""，devices 只有 2K USB Camera。iPhone 根本没宣告，不是权限/判断问题。
+- 根因一：helper 每约 7 秒新起进程、DiscoverySession 等 6 秒就退出，会话反复拆建，iPhone 还没被唤醒宣告会话就没了。修复：helper 新增 watch 长驻模式（KVO devices + wasConnected/wasDisconnected 通知 + 5 秒心跳 JSON），主进程常驻该进程缓存最新快照，native:list 不再新起进程。
+- 根因二：stream 模式发现会话在 waitDevices 返回后被释放，连续互通设备可能被系统回收，表现为流约一秒中断。修复：stream 全程保留发现会话；监听 wasInterrupted/interruptionEnded/runtimeError/wasDisconnected 并写 stderr，中断结束/运行时错误自动 startRunning 恢复（最多 5 次）；preset .high 不可用退 .medium。
+- 系统层：Apple 官方说明在 iPhone 上点过「断开连接」后，要用 USB 线重新连接才能把 iPhone 加回来，无线不会自己回来；界面未识别状态已加此提示。Mac mini 无内置摄像头且插着 USB 摄像头时无线自动切换条件更苛刻，优先有线。
+- 未验证：真机打包后 iPhone 是否宣告、提示是否出现、流是否稳定。含原生 helper + 主进程改动，需打包一次且先 Cmd+Q 退出旧进程。
 
-- 2026-12-20 Apple 来源报「没有获取到任何设备」（排查中）：诊断面板四项全绿（系统已宣告「"hpp"的相机」Model ID iPhone18,2、蓝牙 RSSI -50），但 getUserMedia 报 NotFoundError/OverconstrainedError。根因方向：连续互通相机是无线虚拟设备，enumerateDevices 返回的 deviceId 会话级不稳定，openDevice 用 `deviceId:{exact}` 请求容易失效。修复：①reportMediaError 透出真实错误名和 message（原来吞掉了，无法定位）；②openDevice 对 apple 类型改用无约束 getUserMedia({video:true})（Mac mini 上连续互通通常是唯一摄像头），拿到后核对真实 label 是不是 iPhone、不是则停掉。真机待验证。
+- 2026-12-21 构建目录防递归膨胀（全 App 统一）：vite（界面构建，类似 webpack 的打包器）输出只用 `renderer-dist/`，electron-builder（把 Electron 打成 .app/.dmg）输出只用 `release/`，`build.files` 只收 `renderer-dist/**` 并明确排除 `!dist/**`、`!release/**`。原理：两者若同用 `dist/` 且 files 含 `dist/**`，builder 生成 `dist/mac-arm64/*.app` 的同时会把这个半成品 .app 当普通文件塞进 app.asar，下一轮再把上一轮的塞进去，体积滚雪球（摄像头实测 asar 268MB），还会损坏 preload/main。打包命令相应改为 `cp -R release/mac*/*.app ~/Desktop/`。旧 `dist/` 只是历史打包产物，不再使用，可移废纸篓。
+
+## 2026-12-21 独立窗口全屏关闭后主预览中断 + 无打开计时
+- 现象：预览拖出独立窗口、全屏后关闭独立窗口，原来主预览窗口不显示画面，相机直接中断；开始预览拿到画面后没有计时，点停止也不统计录制/打开相机多久。
+- 根因：popoutPreview 为把摄像头让给独立窗在主窗 stopStream()，而 onPopoutClosed 只清状态+refreshDevices 枚举、从不重新打开，主窗流停了没人接回来。计时只有录制秒数（按钮上），没有相机打开时长，独立窗录制秒数也不回报主窗。
+- 修复：拖出时记下 wasRunning/来源/选中设备/局域网地址，关独立窗后 resumeAfterPopoutClosed 自动恢复主窗预览（350ms 后首试、之后每 700ms 重试共 6 次，Apple 走 startAppleWatch+pollApple 自动打开，恢复失败明说并结束统计）；主窗点过「停止」（popoutStoppedByUser）则不自动恢复。新增打开相机计时 session：running/独立窗回报 running 时开始，拖出与关窗恢复不清零，点停止/切来源/设备断开结束，状态行报「打开相机 HH:MM:SS，录制共 HH:MM:SS」，参数行加打开相机时长/录制时长两框实时显示；录制计时改时间戳计算，独立窗经 popout-state 回报 recordSeconds/cameraSeconds，录制结束/关窗时计入总时长不重复计。
+- 验证：node --check main/preload、vite build 通过，产物含打开相机时长/录制时长/主窗口预览已恢复文案。未验证：真机拖出→全屏→关窗后主窗画面是否自动回来（USB 设备释放时序、iPhone 宣告）、关窗时正在录制的录制文件是否完整落盘、计时数字与实际是否对得上。
+
+## 2026-12-21 连接回执 + 手动选相机（体验增强）
+- 诉求：①连 iPhone 时不知道「发出去对方回没回」，想要一个明确的连接成功回执；②像 FaceTime 一样能手动选读哪台摄像头（海康 USB 插上会抢默认，用户无法手动切到 iPhone）。
+- 实现（src/App.vue，纯前端 + 复用已有 native helper 数据）：
+  1. 新增 nativeDevices（存 native:list 枚举到的完整设备列表，含 modelID/isContinuity/isConnected）、nativeConnected（连接回执）、selectedNativeId（下拉框选中项）。
+  2. pollApple 里把 native 枚举结果存进 nativeDevices；检测到 isContinuity 设备时写 nativeConnected（label/modelID/uniqueID），未检测到时清空。
+  3. 模板 Apple 来源下加「连接回执」卡片：nativeConnected 有值时绿底显示「✅ iPhone 已连接成功 + 设备名/型号/唯一标识」，无值时灰底显示「等待 iPhone 连接… + 横放锁屏后置朝上靠近 Mac」提示。
+  4. 加「手动选择摄像头」下拉框：列出 native 枚举到的全部设备（连续互通标 📱[连续互通]、普通摄像头标 📷，带 modelID），选中后 selectNativeDevice 分流——连续互通走 startNative（原生 AVFoundation 取帧），普通摄像头回到 WebRTC openDevice。
+- 验证：vite build 通过（10 modules）。未验证：真机下拉框切换海康 USB ↔ iPhone 的画面是否正常、回执卡片在断开后是否及时变灰。
