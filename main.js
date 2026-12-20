@@ -6,6 +6,7 @@ const { app, BrowserWindow, ipcMain, session, systemPreferences, screen } = requ
 const path = require('path')
 const net = require('net')
 const os = require('os')
+const { execFile } = require('child_process')
 let win
 let popoutWin = null
 let prevBounds = null // 窗口模式前的窗口位置/大小，退出时恢复
@@ -70,6 +71,52 @@ ipcMain.handle('camera:permission', () => {
     return { status: systemPreferences.getMediaAccessStatus('camera'), platform: process.platform }
   }
   return { status: 'unknown', platform: process.platform }
+})
+
+// Apple 来源连接诊断：读系统蓝牙/连续互通相机宣告状态，帮用户判断「连没连上」。
+// 只读不弹窗，返回可展示的字段；非 macOS 返回 unsupported。
+ipcMain.handle('camera:continuity-diagnose', async () => {
+  if (process.platform !== 'darwin') return { ok: false, platform: process.platform, reason: 'unsupported' }
+  const diag = { ok: true, platform: 'darwin', bluetooth: null, blePeer: null, wifi: null, camera: null, hint: '' }
+  const run = (cmd, args, timeout = 8000) => new Promise(resolve => {
+    execFile(cmd, args, { timeout, maxBuffer: 1024 * 1024 }, (err, stdout) => resolve(err ? null : String(stdout || '')))
+  })
+  // 蓝牙：controller State 是否 On，以及有没有一个 BLE 的 Apple 设备（通常是 iPhone 的 hpp 通道）
+  try {
+    const bt = await run('/usr/sbin/system_profiler', ['SPBluetoothDataType'])
+    if (bt) {
+      const stateMatch = bt.match(/State:\s*(\w+)/)
+      diag.bluetooth = stateMatch ? stateMatch[1].toLowerCase() : 'unknown'
+      // 有 BLE 服务且 Vendor 是 Apple（0x004C）的设备，视为可能连上的 iPhone
+      const hasBleApple = /Services:\s*[^<]*<\s*[^>]*BLE/i.test(bt) && /Vendor ID:\s*0x004C/i.test(bt)
+      diag.blePeer = hasBleApple
+    }
+  } catch { /* 蓝牙读不到不致命 */ }
+  // Wi-Fi：当前是否连了网络
+  try {
+    const wifi = await run('/usr/sbin/system_profiler', ['SPAirPortDataType'])
+    if (wifi) {
+      const net = wifi.match(/Current Network Information:[\s\S]*?Network Type:\s*(\w+)/)
+      diag.wifi = net ? true : null
+      if (!diag.wifi && /PHY Mode:/.test(wifi)) diag.wifi = true
+    }
+  } catch { /* ignore */ }
+  // 摄像头：系统是否已宣告任何摄像头设备（连续互通相机宣告后这里会列出 iPhone）
+  try {
+    const cam = await run('/usr/sbin/system_profiler', ['SPCameraDataType'])
+    diag.camera = !!cam && /\S/.test(cam.trim())
+  } catch { /* ignore */ }
+  // 综合提示
+  if (!diag.bluetooth || diag.bluetooth !== 'on') {
+    diag.hint = '蓝牙没开或读不到：打开 Mac 蓝牙，且 iPhone 蓝牙也开。'
+  } else if (!diag.blePeer) {
+    diag.hint = '蓝牙已开，但没检测到 iPhone 的蓝牙连接：iPhone 靠近 Mac、两台设备同 Apple ID 且都开蓝牙/Wi-Fi。'
+  } else if (!diag.camera) {
+    diag.hint = '蓝牙已连上 iPhone，但系统还没宣告连续互通相机：检查 iPhone「设置→通用→隔空播放与连续互通→连续互通相机」开关、横放并锁屏，Mac 端「系统设置→通用→隔空投送与连续互通→连续互通相机」勾选，首次建议 USB 线连一次点「信任」。'
+  } else {
+    diag.hint = '系统已宣告摄像头：在 App 点「获取权限」后即可识别到 iPhone 并预览。'
+  }
+  return diag
 })
 
 // 窗口模式：应用窗口贴合屏幕工作区（workArea 已扣除顶部菜单栏和底部 Dock，不遮挡），退出恢复原 bounds

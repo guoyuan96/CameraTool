@@ -46,6 +46,10 @@ const appleAutoOpen = ref(false)
 let appleWatchTimer = null
 let applePolling = false
 const appleProbedIds = new Set()     // 无权限时已逐台核对过真实名字的设备，避免每秒重复打开错来源摄像头
+// Apple 来源连接诊断：蓝牙/连续互通宣告状态，帮用户判断「连没连上」
+const diag = ref(null)               // { bluetooth, blePeer, wifi, camera, hint }
+const diagLoading = ref(false)
+let diagTimer = null
 let snapshotTimer = null
 let recordDrawTimer = null
 
@@ -343,6 +347,29 @@ function stopAppleWatch() {
   appleAutoOpen.value = false
 }
 
+// Apple 来源连接诊断：读系统蓝牙/连续互通宣告状态，绿/红/黄点实时反馈「连没连上」
+async function runDiagnose() {
+  if (category.value !== 'apple') return
+  diagLoading.value = true
+  try {
+    const r = await window.api?.continuityDiagnose?.()
+    diag.value = (r && r.ok) ? r : null
+  } catch { diag.value = null } finally { diagLoading.value = false }
+}
+function startDiagnose() {
+  if (category.value !== 'apple') return
+  if (diagTimer) { runDiagnose(); return }
+  runDiagnose()
+  diagTimer = setInterval(runDiagnose, 3000) // 每 3 秒刷一次，不用太频繁
+}
+function stopDiagnose() {
+  if (diagTimer) { clearInterval(diagTimer); diagTimer = null }
+}
+function permissionLabel() {
+  const m = { granted: '已授权', denied: '被拒绝', restricted: '受限制', 'not-determined': '未决定', unknown: '未知' }
+  return m[permissionState.value] || '未知'
+}
+
 // 按来源找设备并打开，这是「获取权限/开始预览」的核心判断：
 // - Apple：只认 iPhone/iPad 互联摄像头，后台查系统列表，识别到自动打开、断开自动重等，绝不打开别的摄像头；
 // - 相机/USB：枚举有线设备，只打开该类；
@@ -569,7 +596,8 @@ function onCategoryChange() {
   if (checked.value) syncModel()
   error.value = ''
   status.value = CONNECT_HINT[category.value]
-  if (category.value === 'apple') startAppleWatch()
+  if (category.value === 'apple') { startAppleWatch(); startDiagnose() }
+  else { stopDiagnose(); diag.value = null }
 }
 
 function stopStream(manual = false) {
@@ -802,6 +830,7 @@ onMounted(async () => {
   }
   syncModel()
   if (!isPopout && category.value === 'apple' && permissionState.value !== 'denied' && permissionState.value !== 'restricted') startAppleWatch()
+  if (!isPopout && category.value === 'apple') startDiagnose()
   if (isPopout) { if (category.value === 'monitor' && lanUrl.value.trim()) { await connectLan() } else { await requestPermission(); if (!running.value) await start() } return }
   if (permissionState.value === 'denied' || permissionState.value === 'restricted') {
     error.value = DENIED_TEXT
@@ -818,6 +847,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('fullscreenchange', onFullscreenChange)
   navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange)
   stopAppleWatch()
+  stopDiagnose()
   stopStream()
 })
 </script>
@@ -879,6 +909,34 @@ onBeforeUnmount(() => {
     </div>
 
     <input class="request-log" readonly :value="requestLog" />
+
+    <!-- Apple 来源连接诊断：绿/红/黄点 + 蓝牙/连续互通宣告状态，一眼看出「连没连上」 -->
+    <div v-if="category === 'apple'" class="diag">
+      <div class="diag-head">
+        <span class="diag-title">iPhone 连续互通连接诊断</span>
+        <button type="button" class="btn small" :disabled="diagLoading" @click="runDiagnose">{{ diagLoading ? '检测中…' : '重新检测' }}</button>
+      </div>
+      <div class="diag-grid">
+        <div class="diag-item">
+          <span class="dot" :class="diag ? (diag.bluetooth === 'on' ? 'green' : 'red') : 'gray'"></span>
+          <span>Mac 蓝牙：{{ !diag ? '检测中' : (diag.bluetooth === 'on' ? '已开启' : (diag.bluetooth || '未开启')) }}</span>
+        </div>
+        <div class="diag-item">
+          <span class="dot" :class="diag ? (diag.blePeer ? 'green' : 'yellow') : 'gray'"></span>
+          <span>iPhone 蓝牙配对：{{ !diag ? '检测中' : (diag.blePeer ? '已连接' : '未检测到') }}</span>
+        </div>
+        <div class="diag-item">
+          <span class="dot" :class="diag ? (diag.camera ? 'green' : 'red') : 'gray'"></span>
+          <span>系统宣告摄像头：{{ !diag ? '检测中' : (diag.camera ? '已宣告' : '未宣告') }}</span>
+        </div>
+        <div class="diag-item">
+          <span class="dot" :class="permissionState === 'granted' ? 'green' : (permissionState === 'denied' || permissionState === 'restricted' ? 'red' : 'yellow')"></span>
+          <span>本 App 摄像头权限：{{ permissionLabel() }}</span>
+        </div>
+      </div>
+      <p v-if="diag" class="diag-hint">{{ diag.hint }}</p>
+    </div>
+
     <p class="status-line">{{ status }}</p>
     <p v-if="error && error !== status" class="err">{{ error }}</p>
 
@@ -998,6 +1056,17 @@ h1{font-size:20px;margin:0 0 12px} h2{font-size:15px;margin:0}
 .lan-input{flex:1;margin:0}
 .lan-candidates{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
 .status-line{margin:0 0 10px;font-size:14px;line-height:1.6;color:#334155}
+.diag{margin:10px 0;padding:12px 14px;background:#fff;border:1px solid #e2e8f0;border-radius:12px}
+.diag-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
+.diag-title{font-size:14px;font-weight:600;color:#111}
+.diag-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px 16px}
+.diag-item{display:flex;align-items:center;gap:8px;font-size:13px;color:#334155}
+.diag-hint{margin:10px 0 0;font-size:13px;line-height:1.6;color:#475569;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px}
+.dot{width:10px;height:10px;border-radius:50%;flex:none;display:inline-block}
+.dot.green{background:#16a34a}
+.dot.red{background:#dc2626}
+.dot.yellow{background:#f59e0b}
+.dot.gray{background:#cbd5e1}
 .frame .lan-img,.circle .lan-img{width:100%;height:100%;object-fit:cover;pointer-events:none}
 .stage.is-fullscreen .frame .lan-img,.popout.is-fullscreen .frame .lan-img{width:100%;height:100%;object-fit:cover}
 </style>

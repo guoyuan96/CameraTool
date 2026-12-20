@@ -3,6 +3,7 @@
 const { contextBridge, ipcRenderer } = require('electron')
 contextBridge.exposeInMainWorld('api', {
   permission: () => ipcRenderer.invoke('camera:permission'),
+  continuityDiagnose: () => ipcRenderer.invoke('camera:continuity-diagnose'),
   scanLan: () => ipcRenderer.invoke('camera:scan-lan'),
   requestPermission: () => ipcRenderer.invoke('camera:request-permission'),
   windowMode: (on) => ipcRenderer.invoke('window:window-mode', !!on),
