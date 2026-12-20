@@ -1,0 +1,17 @@
+// IPC 名必须与 main.js 的 ipcMain.handle 一致：camera:permission / camera:request-permission
+// requestPermission 返回 { granted, status, platform, error? }，界面据此显示结果，不能丢弃返回值
+const { contextBridge, ipcRenderer } = require('electron')
+contextBridge.exposeInMainWorld('api', {
+  permission: () => ipcRenderer.invoke('camera:permission'),
+  scanLan: () => ipcRenderer.invoke('camera:scan-lan'),
+  requestPermission: () => ipcRenderer.invoke('camera:request-permission'),
+  windowMode: (on) => ipcRenderer.invoke('window:window-mode', !!on),
+  toggleFullscreen: () => ipcRenderer.invoke('window:toggle-fullscreen'),
+  onFullscreenChange: (cb) => ipcRenderer.on('window:fullscreen-change', (_e, on) => cb(on)),
+  popout: (category) => ipcRenderer.invoke('window:popout', category),
+  onPopoutClosed: (cb) => ipcRenderer.on('window:popout-closed', () => cb()),
+  controlPopout: (cmd, payload) => ipcRenderer.invoke('window:popout-control', cmd, payload),
+  onPopoutControl: (cb) => ipcRenderer.on('window:popout-control', (_e, cmd, payload) => cb(cmd, payload)),
+  reportPopoutState: (state) => ipcRenderer.invoke('window:popout-state', state),
+  onPopoutState: (cb) => ipcRenderer.on('window:popout-state', (_e, state) => cb(state))
+})

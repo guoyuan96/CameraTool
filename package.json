@@ -1,0 +1,50 @@
+{
+  "build": {
+    "afterPack": "build/after-pack.cjs",
+    "appId": "com.guoyuan.camera-check",
+    "files": [
+      "main.js",
+      "preload.js",
+      "dist/**",
+      "package.json"
+    ],
+    "mac": {
+      "extendInfo": {
+        "NSCameraUsageDescription": "摄像头检测需要访问摄像头以预览画面。",
+        "NSCameraUseContinuityCameraDeviceType": true
+      },
+      "target": "dmg",
+      "icon": "build/icon.png",
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false
+    },
+    "productName": "摄像头检测",
+    "win": {
+      "target": "nsis",
+      "icon": "build/icon.png"
+    },
+    "icon": "build/icon.png"
+  },
+  "dependencies": {
+    "vue": "^3.5.13"
+  },
+  "description": "摄像头检测（iPhone连续互通/Action/Pocket/USB）",
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.1",
+    "electron": "^33.2.1",
+    "electron-builder": "^25.1.8",
+    "vite": "^6.0.7"
+  },
+  "main": "main.js",
+  "name": "camera-check-v2",
+  "private": true,
+  "scripts": {
+    "build": "vite build",
+    "dev": "vite",
+    "pack": "vite build && electron-builder",
+    "start": "vite build && electron ."
+  },
+  "version": "1.0.0"
+}
