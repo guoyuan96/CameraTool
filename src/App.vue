@@ -147,13 +147,14 @@ function setStatusFromDevices() {
 // getUserMedia 失败按原因给状态行，绝不静默清空
 function reportMediaError(e, action) {
   const name = e?.name || ''
+  const msg = e?.message || ''
   if (name === 'NotAllowedError' || name === 'SecurityError') {
     permissionState.value = 'denied'
     error.value = DENIED_TEXT
     status.value = DENIED_TEXT
   } else if (name === 'NotFoundError' || name === 'OverconstrainedError') {
-    error.value = '没有获取到任何设备：先连接设备让 Mac 识别到摄像头，再点「获取权限」。'
-    status.value = `${grantedPrefix()}未检测到摄像头，请先连接设备：${CONNECT_HINT[category.value]}Mac 识别到后再点「获取权限」。无设备时点「获取权限」也拿不到画面。`
+    error.value = `没有获取到任何设备（${name}${msg ? '：' + msg : ''}）：先连接设备让 Mac 识别到摄像头，再点「获取权限」。`
+    status.value = `${grantedPrefix()}未检测到摄像头（${name}）：请先连接设备：${CONNECT_HINT[category.value]}Mac 识别到后再点「获取权限」。无设备时点「获取权限」也拿不到画面。`
   } else if (name === 'NotReadableError' || name === 'AbortError') {
     error.value = '摄像头无法读取，可能被其他软件占用：关闭占用摄像头的软件后点「开始预览」重试。'
     status.value = error.value
@@ -227,7 +228,21 @@ async function openDevice(deviceId) {
   starting.value = true
   status.value = `正在打开「${device?.label || '摄像头'}」…`
   try {
-    const newStream = await navigator.mediaDevices.getUserMedia(videoConstraints(deviceId))
+    // 连续互通相机（apple 类型）的 deviceId 是无线虚拟设备、会话级不稳定，
+    // 用 exact deviceId 请求容易 NotFoundError/OverconstrainedError；Mac mini 上它通常也是
+    // 唯一摄像头，直接用无约束 {video:true} 拿到默认设备即可，再核对真实 label 是不是 iPhone。
+    const isApple = device?.type === 'apple' || classify(device?.label || '') === 'apple'
+    const constraints = isApple ? { audio: false, video: true } : videoConstraints(deviceId)
+    const newStream = await navigator.mediaDevices.getUserMedia(constraints)
+    const track = newStream.getVideoTracks()[0]
+    // 无约束请求可能拿到别的默认摄像头：核对真实 label，不是目标类别就停掉
+    const realLabel = track?.label || device?.label || ''
+    if (isApple && classify(realLabel) !== 'apple') {
+      newStream.getTracks().forEach(t => t.stop())
+      error.value = `默认摄像头「${realLabel}」不是 iPhone 互联摄像头，请确认系统相机列表里 iPhone 已宣告。`
+      status.value = error.value
+      return false
+    }
     permissionState.value = 'granted'
     await adoptStream(newStream, device)
     return true
