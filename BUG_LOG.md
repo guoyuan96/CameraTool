@@ -48,3 +48,8 @@
 
 ## 更新日志
 - 2026-12-20 19:52 排查「选 Apple 产品读不到 iPhone 相机」：定位 enumerateOnly 丢弃空 deviceId 占位项的代码 bug，修复 enumerateOnly/videoConstraints/状态文案，vite build 通过。
+
+- 2026-12-20 Apple 来源仍读不到 iPhone（真根因：设备名是「hpp的相机」）：用户反馈昨晚能连（先有线读到后置，拔线后无线也能连），今天连不上。排查发现系统其实已通过无线宣告了连续互通相机，但设备显示名是 `"hpp"的相机`（hpp 是 iPhone 的蓝牙广播名，无线连接时系统拿蓝牙设备名当相机名，Model ID 实为 iPhone18,2）。classify() 正则只认 iphone/ipad/mac/continuity/连续互通/facetime，`"hpp"的相机` 一个都不匹配，落到兜底归成 'usb'，导致 Apple 来源的 pollApple/openByCategory 里 `find(d => d.type === 'apple')` 找不到它，界面误报「未识别到 iPhone」。修复：classify() 增加中文系统「xxx的相机」后缀识别（连续互通相机无线时蓝牙名可为任意名，不能只靠 iphone 关键字），正则 `/的相机/` 也归 apple。用 8 组设备名（hpp的相机/iPhone Camera/DJI/海康/USB 等）实测全部归类正确。另加连接诊断面板（camera:continuity-diagnose 读蓝牙/宣告/权限，界面绿红黄点展示）。vite build 通过，真机已确认系统宣告 hpp 相机、App 需点获取权限后预览。
+
+## 更新日志
+- 2026-12-20 19:53 定位真根因：系统已无线宣告连续互通相机，但设备名是「"hpp"的相机」，classify 正则匹配不到 iphone 字样归成 usb；修复 classify 增加「的相机」后缀识别，实测 8 组设备名归类正确。

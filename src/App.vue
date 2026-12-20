@@ -73,10 +73,14 @@ const CONNECT_HINT = {
 }
 const DENIED_TEXT = '摄像头权限被拒绝：请到「系统设置 → 隐私与安全性 → 摄像头」打开本 App，然后点「获取权限」。如果列表里没有本 App 或点了仍不弹窗，在终端执行 tccutil reset Camera com.guoyuan.camera-check 后重开 App 再点「获取权限」。'
 
-// 按系统读取到的设备名归类；型号直接显示设备名原文，不另编型号
+// 按系统读取到的设备名归类；型号直接显示设备名原文，不另编型号。
+// 连续互通相机无线连接时，系统会用 iPhone 的「蓝牙设备名」来命名相机，
+// 如 `"hpp"的相机` / `"iPhone"的相机`（蓝牙名可能是用户自己起的任意名字，不一定是 "iPhone"），
+// 所以不能只靠 iphone/ipad 关键字，还要识别「xxx 的相机」这种中文系统格式。
 function classify(label) {
   const t = (label || '').toLowerCase()
   if (/iphone|ipad|mac|continuity|连续互通|facetime/.test(t)) return 'apple'
+  if (/的相机/.test(t)) return 'apple' // 中文系统「"蓝牙名"的相机」= 连续互通相机
   if (/hikvision|海康|ezviz|萤石|xiaomi|小米|监控|ipc|imou|乐橙/.test(t)) return 'monitor'
   if (/dji|action|pocket|osmo|nikon|尼康|fujifilm|富士|canon|佳能|sony|索尼|gopro|insta360/.test(t)) return 'camera'
   return 'usb'
