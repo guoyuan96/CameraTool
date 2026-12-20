@@ -55,3 +55,5 @@
 - 2026-12-20 19:53 定位真根因：系统已无线宣告连续互通相机，但设备名是「"hpp"的相机」，classify 正则匹配不到 iphone 字样归成 usb；修复 classify 增加「的相机」后缀识别，实测 8 组设备名归类正确。
 
 - 2026-12-20 权限已授权仍报未识别到 iPhone（死锁修复）：诊断面板四项全绿（蓝牙/配对/宣告/授权），但 pollApple 仍报「未识别到 iPhone」，且 appleOthersText 说「系统当前没有识别到任何摄像头」。根因：Chromium 对 Continuity Camera 的已知行为——渲染进程没成功 getUserMedia 前，enumerateDevices() 不暴露连续互通相机（返回空），而 pollApple 的探测分支条件 `permissionState !== 'granted'` 在已授权时被跳过，形成死锁：权限 granted → 不探测 → enumerateDevices 空 → 永远报未识别。修复：pollApple 增加「已授权但枚举为空 → 主动 getUserMedia({video:true}) 唤醒连续互通相机，再重新枚举」分支（appleWakeTried 防重复），拉到 iPhone 直接 adoptStream 预览，拉到别的摄像头停掉后重新枚举找 iPhone。vite build 通过。
+
+- 2026-12-20 识别不能靠设备名（用户指出）：用户指出 iPhone 名字是 HPP，不能把 HPP 当判断条件——换 iPad/iPad Air/iPad Pro/别的 iPhone 名字就变了，会识别不到。确认设计：连续互通相机的显示名永远是「"<设备名>"的相机」（中文系统）或「"<Device Name>" Camera」（英文系统），与设备具体名字无关，只看格式后缀。修正 classify：①中文「xxx的相机」后缀识别；②英文「带引号的 "..." Camera」识别（普通 USB 摄像头名如 Logitech BRIO 4K Stream Camera 不带引号，靠引号特征区分开避免误判）；③兜底 iphone/ipad/continuity/facetime。用 15 组用例（HPP/小郭/iPad Air/John's iPad/英文 Camera/DJI/Logitech/海康等）实测全部归类正确，含之前误判的 Logitech 英文摄像头名。
