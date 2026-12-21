@@ -155,3 +155,7 @@
 - 根因：已连设备只存 localStorage，包内界面与桌面热更新界面页面来源不同、存储分区隔离，切换加载来源后记录读不到；提示类元素（三步说明/请求框/连接提示/日志行/红字错误）还留在模板里。
 - 修复：known:load/known:save 主进程落盘 userData/known-devices.json，启动合并文件+旧 localStorage 并回写，已连行恒显示台数；删五处提示元素，错误只写 debug.log。
 - 验证：vite build、node --check main/preload 通过，构建产物无等待连接/三步说明文案；同步桌面回读字节一致。未验证：真机打包后已连设备是否恢复显示（旧记录若只在旧来源 localStorage 里，靠重新枚举自动记回）。
+
+## 2026-12-21 版本号/检查更新/DMG
+- 此前有版本号但界面不显示、无检查更新、DMG 产物名不带版本且无发布配置。现界面显示 v1.0.0，手动检查更新查 `guoyuan96/CameraCheck` Releases（私有/无 Release 时 404 如实提示），DMG 配置补齐。单测补版本号比对与 404/新版/最新版判定（假 fetch）。
+- 2026-12-21 改名 CameraTool：文件夹/仓库/热更新路径/检查更新同步改名，旧名仅保留在本日志历史条目中；appId `com.guoyuan.camera-check` 与 userData 目录不改，避免权限与记录丢失。主进程路径改动需打包一次。

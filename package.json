@@ -16,12 +16,16 @@
         "NSCameraUseContinuityCameraDeviceType": true,
         "NSMicrophoneUsageDescription": "摄像头检测录制视频时需要访问麦克风，把声音录进视频。"
       },
-      "target": "dmg",
+      "target": [
+        "dmg",
+        "zip"
+      ],
       "icon": "build/icon.png",
       "entitlements": "build/entitlements.mac.plist",
       "entitlementsInherit": "build/entitlements.mac.plist",
       "hardenedRuntime": true,
-      "gatekeeperAssess": false
+      "gatekeeperAssess": false,
+      "artifactName": "${productName}-${version}-${arch}.${ext}"
     },
     "productName": "摄像头检测",
     "win": {
@@ -37,6 +41,17 @@
     ],
     "directories": {
       "output": "release"
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "guoyuan96",
+        "repo": "CameraTool",
+        "releaseType": "release"
+      }
+    ],
+    "dmg": {
+      "artifactName": "${productName}-${version}-${arch}.${ext}"
     }
   },
   "dependencies": {
@@ -50,14 +65,15 @@
     "vite": "^6.0.7"
   },
   "main": "main.js",
-  "name": "camera-check-v2",
+  "name": "camera-tool",
   "private": true,
   "scripts": {
     "build": "vite build",
     "dev": "vite",
     "pack": "vite build && bash scripts/build-native.sh && electron-builder",
     "start": "vite build && electron .",
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test tests/*.test.mjs",
+    "dist": "vite build && bash scripts/build-native.sh && electron-builder --publish always"
   },
   "version": "1.0.0"
 }

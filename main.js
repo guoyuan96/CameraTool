@@ -15,7 +15,7 @@ let prevBounds = null // 窗口模式前的窗口位置/大小，退出时恢复
 
 // 界面热更新：优先加载桌面源码 renderer-dist，改界面同步构建产物后自动刷新，不用打包；主进程改动仍需打包且必须 Cmd+Q 退出旧进程再打开（只 open 会唤回旧进程，新 main/preload 不生效）
 const os2 = require('os')
-const extDist = process.env.CAMERA_RENDERER || path.join(os2.homedir(), 'Desktop', 'camera-check', 'renderer-dist', 'index.html')
+const extDist = process.env.CAMERA_RENDERER || path.join(os2.homedir(), 'Desktop', 'CameraTool', 'renderer-dist', 'index.html')
 const bundledDist = path.join(__dirname, 'renderer-dist', 'index.html')
 function distFile() {
   // 桌面源码界面只要存在就优先用它（热更新入口）；按 mtime 比新旧会在打包后
@@ -35,7 +35,7 @@ function watchHot() {
   setInterval(check, 2000)
 }
 function preloadFile() {
-  const ext = path.join(os2.homedir(), 'Desktop', 'camera-check', 'preload.js')
+  const ext = path.join(os2.homedir(), 'Desktop', 'CameraTool', 'preload.js')
   try { if (fs.existsSync(ext)) return ext } catch {}
   return path.join(__dirname, 'preload.js')
 }
@@ -277,7 +277,7 @@ function helperPath() {
   const cands = [
     process.resourcesPath && path.join(process.resourcesPath, 'native', 'continuity-helper'),
     path.join(__dirname, 'native', 'continuity-helper'),
-    path.join(os2.homedir(), 'Desktop', 'camera-check', 'native', 'continuity-helper'),
+    path.join(os2.homedir(), 'Desktop', 'CameraTool', 'native', 'continuity-helper'),
   ]
   return cands.find(c => c && fs.existsSync(c)) || null
 }

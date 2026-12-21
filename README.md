@@ -40,7 +40,7 @@ npm run pack     # electron-builder 打包（Mac dmg / Windows nsis，未签名�
 
 - 2026-12-21 debug 模式：Apple 来源每秒枚举变量（raw/list label/hasLabel/type/permissionState/appleAutoOpen/running/target）显示在界面 debug 面板并追加落盘 userData/debug.log，用于断点定位 iPhone 互联不出现卡在哪一步。
 
-- 2026-12-21 原生 AVFoundation 连续互通（debug 实测后）：debug.log 316 行全为 raw=0/list=[]/permissionState=granted/target=null，且打包 App 主 Info.plist 与 Helper (Plugin) Info.plist 均已有 NSCameraUseContinuityCameraDeviceType=true——不是 Vue 判断/权限问题，是 Chromium enumerateDevices 不枚举连续互通相机。按 Apple 手册新增 native/continuity-helper.swift：DiscoverySession deviceTypes=[.continuityCamera,.external,.builtInWideAngleCamera] 枚举（isContinuityCamera 判定），stream 模式 AVCaptureSession+VideoDataOutput 输出 JPEG 帧，主进程解析转发渲染层预览/截图。打包先跑 scripts/build-native.sh 用 swiftc 编译 helper 并经 extraResources 打进 App；无 swiftc 明确报错。界面热更新：优先加载 ~/Desktop/camera-check/dist，变化自动刷新（主进程改动仍需打包）。点 X 只关窗口不退出，Dock 点击 activate 重开。
+- 2026-12-21 原生 AVFoundation 连续互通（debug 实测后）：debug.log 316 行全为 raw=0/list=[]/permissionState=granted/target=null，且打包 App 主 Info.plist 与 Helper (Plugin) Info.plist 均已有 NSCameraUseContinuityCameraDeviceType=true——不是 Vue 判断/权限问题，是 Chromium enumerateDevices 不枚举连续互通相机。按 Apple 手册新增 native/continuity-helper.swift：DiscoverySession deviceTypes=[.continuityCamera,.external,.builtInWideAngleCamera] 枚举（isContinuityCamera 判定），stream 模式 AVCaptureSession+VideoDataOutput 输出 JPEG 帧，主进程解析转发渲染层预览/截图。打包先跑 scripts/build-native.sh 用 swiftc 编译 helper 并经 extraResources 打进 App；无 swiftc 明确报错。界面热更新：优先加载 ~/Desktop/CameraTool/dist，变化自动刷新（主进程改动仍需打包）。点 X 只关窗口不退出，Dock 点击 activate 重开。
 
 ## 2026-12-21 点 X 不退出
 - macOS 点窗口 X 只关窗口、不退出 App，点 Dock 图标经 activate 重开/唤回窗口；真正退出走 Cmd+Q 或 Dock 右键退出。主进程改动，需重新打包一次后生效，界面热更新机制不变。
@@ -58,7 +58,7 @@ npm run pack     # electron-builder 打包（Mac dmg / Windows nsis，未签名�
 - 根因一：vite 输出与 electron-builder 输出同用 `dist`，builder 把正在生成的 `dist/mac-arm64/*.app` 递归打进 app.asar（实测桌面 App asar 268MB），preload/main 可能缺失损坏，表现为独立窗口「接口未加载」、全屏无反应。现 vite 输出 `renderer-dist`、builder 输出 `release`，files 只打 `renderer-dist/**`。
 - 根因二：点 X 不退出后只 `open` 会唤回旧进程，新 main/preload 不生效、热更新的新界面跑在旧 preload 上。打包后必须 Cmd+Q 完全退出再打开。主进程另优先加载桌面源码 `preload.js`，preload 改动重开窗口即生效。
 - 切来源复位 starting/requesting/scanning 并作废旧来源未完成的打开（openSeq），按钮不再卡 disabled；全屏无 IPC 时退到预览区 requestFullscreen，失败明说；独立窗口失败显示 api 接口清单。debug 首行记录 apiVersion/keys。
-- 打包命令改为从 release 拷贝：`cd ~/Desktop/camera-check && npm install && npm run pack && cp -R release/mac*/*.app ~/Desktop/ && open ~/Desktop/摄像头检测.app`（打包前先 Cmd+Q 退出旧 App）。
+- 打包命令改为从 release 拷贝：`cd ~/Desktop/CameraTool && npm install && npm run pack && cp -R release/mac*/*.app ~/Desktop/ && open ~/Desktop/摄像头检测.app`（打包前先 Cmd+Q 退出旧 App）。
 
 ## iPhone 互联触发（2026-12-21）
 - 原生 helper 以 watch 长驻模式保持 DiscoverySession 存活等 iPhone 宣告，设备变化即推送快照；不要改回短进程轮询，会话反复拆建会导致 iPhone 不宣告、手机无连接提示。
@@ -87,7 +87,7 @@ npm run pack     # electron-builder 打包（Mac dmg / Windows nsis，未签名�
 - 根因：预览流只开视频轨（getUserMedia audio:false），录制直接录预览流，文件里根本没有音频轨；打包还缺 NSMicrophoneUsageDescription，系统不会弹麦克风授权框。
 - 修复：点「开始录制视频」时单独打开麦克风并把音频轨并进录制流（只进录制文件、不进预览，防回声）。选麦顺序：DJI 接收器 → 与当前摄像头同组（groupId 相同，如 iPhone/USB 摄像头自带麦）→ 系统默认输入；关回声消除/降噪/自动增益，保留领夹麦原声。状态行明说「录制中…声音来自：<麦克风名>」，保存后报「含声音/无声音」；麦克风被拒/没找到/静音时明说原因，绝不静默录无声。网络 MP4 自带声音时用自带的。原生连续互通（JPEG 帧）画面此前点录制会被拦，现画到 canvas 录制并同样补麦克风。
 - 主进程新增 camera:request-microphone（askForMediaAccess('microphone')），package.json 加 NSMicrophoneUsageDescription，after-pack 把用途说明写进主 App + 每个 Helper 的 Info.plist（audio-input entitlement 原已有）。这三处是主进程/打包改动，需打包一次后系统才弹麦克风「允许」框；界面热更新已同步，打包前若麦克风从未授权，点录制会明说先打包、只录无声画面，不硬开麦克风冒险。
-- 打包命令（先 Cmd+Q 完全退出旧 App）：`cd ~/Desktop/camera-check && npm install && npm run pack && cp -R release/mac*/*.app ~/Desktop/ && open ~/Desktop/摄像头检测.app`
+- 打包命令（先 Cmd+Q 完全退出旧 App）：`cd ~/Desktop/CameraTool && npm install && npm run pack && cp -R release/mac*/*.app ~/Desktop/ && open ~/Desktop/摄像头检测.app`
 
 ## 2026-12-21 录制编码回退
 - 点「开始录制视频」优先录 MP4（H.264+AAC，码率 8Mbps/128kbps）；若系统编码运行时失败（EncodingError），不用重新点：自动改用 WebM（VP9+Opus，再不行 VP8+Opus/WebM）继续录制，声音不中断，状态行会明说改用了哪种编码。失败的那一试不会存成 0 秒文件。录制超过 5 秒后编码出错，会保存已录到的部分并明说。
@@ -97,7 +97,7 @@ npm run pack     # electron-builder 打包（Mac dmg / Windows nsis，未签名�
 - 界面 debug 面板已删除，不再前台展示每秒枚举变量（功能已正常）；常规轮询/分辨率能力等变量也不再落盘，日志不再被每秒一行刷大。
 - 日志只写错误：任何点击/功能操作的错误提示（error 行）、失败类状态行（失败/出错/断开/无声音/打不开/未识别到等）、未捕获异常/Promise 拒绝、原生 helper 报错/退出、主进程未捕获错误，全部追加写入 `~/Library/Application Support/camera-check-v2/debug.log`；同一错误连发 10 秒内只记一次。局域网画面地址里的账号密码写日志前打码，不存明文。
 - 状态行下方显示日志文件路径和大小（每 15 秒刷新，写日志后即时更新），主进程支持后另有「清空日志」按钮；日志超过 5MB 自动轮转一份 debug.log.1。2026-12-21 已把旧 debug.log（约 453KB）清空，从零开始记。
-- 界面改动热更新生效、不用打包即可关面板+错误落盘+显示路径；日志大小/清空按钮/主进程错误落盘是主进程改动（debug:info/debug:clear），需打包一次后才显示大小和按钮，打包前只显示路径。打包命令（先 Cmd+Q 完全退出旧 App）：`cd ~/Desktop/camera-check && npm install && npm run pack && cp -R release/mac*/*.app ~/Desktop/ && open ~/Desktop/摄像头检测.app`
+- 界面改动热更新生效、不用打包即可关面板+错误落盘+显示路径；日志大小/清空按钮/主进程错误落盘是主进程改动（debug:info/debug:clear），需打包一次后才显示大小和按钮，打包前只显示路径。打包命令（先 Cmd+Q 完全退出旧 App）：`cd ~/Desktop/CameraTool && npm install && npm run pack && cp -R release/mac*/*.app ~/Desktop/ && open ~/Desktop/摄像头检测.app`
 
 ## 2026-12-21 日志大小 0.00MB 格式 + 只追加
 - 状态行下日志行显示为「日志：~/Library/Application Support/camera-check-v2/debug.log 0.00MB」，大小统一 MB 两位小数（不再 B/KB 混排、不再缺大小）。
@@ -105,11 +105,19 @@ npm run pack     # electron-builder 打包（Mac dmg / Windows nsis，未签名�
 - 日志只追加写入：删「清空日志」按钮与 debug:clear，删超 5MB 轮转改名，主进程只用 appendFileSync，永不覆盖/清空/改名。
 
 ## 2026-12-21 界面热更新
-- 热更新机制在主进程：优先加载桌面源码 `~/Desktop/camera-check/renderer-dist/index.html`，2 秒轮询其内容哈希，界面构建产物同步后（assets 先、index.html 最后）自动刷新，不用打包；桌面 dist 不存在才退回包内界面。
-- 这次必须重新打包一次：运行中的旧 App 主进程没有/未启用这段热更新代码，源码里有也不生效。先 Cmd+Q 完全退出旧 App（点 X 只关窗口、旧进程还在，只 open 会唤回旧进程），不删桌面 App：`cd ~/Desktop/camera-check && npm install && npm run pack && cp -R release/mac*/*.app ~/Desktop/ && open ~/Desktop/摄像头检测.app`
+- 热更新机制在主进程：优先加载桌面源码 `~/Desktop/CameraTool/renderer-dist/index.html`，2 秒轮询其内容哈希，界面构建产物同步后（assets 先、index.html 最后）自动刷新，不用打包；桌面 dist 不存在才退回包内界面。
+- 这次必须重新打包一次：运行中的旧 App 主进程没有/未启用这段热更新代码，源码里有也不生效。先 Cmd+Q 完全退出旧 App（点 X 只关窗口、旧进程还在，只 open 会唤回旧进程），不删桌面 App：`cd ~/Desktop/CameraTool && npm install && npm run pack && cp -R release/mac*/*.app ~/Desktop/ && open ~/Desktop/摄像头检测.app`
 - 打包后改界面只同步 renderer-dist 自动刷新；只有主进程（main.js/preload.js/原生 helper）改动才再打包。
 
 ## 2026-12-21 已连设备恢复 + 删提示
 - 「已连过的设备」改存主进程文件 `~/Library/Application Support/camera-check-v2/known-devices.json`（known:load/known:save），打开时与本机旧记录合并恢复；不再只靠 localStorage——包内界面与桌面热更新界面来源不同，localStorage 分区隔离，换来源记录就消失。已连设备行恒显示台数（0 台也显示），枚举到带真实名字的设备会自动记回。
 - 删提示：顶部三步说明、请求时间框、iPhone 连接提示框、日志路径行、红色错误行全部删除；错误只追加写入 debug.log，状态行保留。
-- 主进程/preload 改动，需与热更新一起打包一次（先 Cmd+Q）：`cd ~/Desktop/camera-check && npm install && npm run pack && cp -R release/mac*/*.app ~/Desktop/ && open ~/Desktop/摄像头检测.app`
+- 主进程/preload 改动，需与热更新一起打包一次（先 Cmd+Q）：`cd ~/Desktop/CameraTool && npm install && npm run pack && cp -R release/mac*/*.app ~/Desktop/ && open ~/Desktop/摄像头检测.app`
+
+## 版本号 / 检查更新 / DMG（2026-12-21）
+- 当前版本 v1.0.0，唯一来源 `package.json` 的 `version`；界面显示版本号。
+- 「检查更新」手动触发：查 GitHub 仓库 `guoyuan96/CameraTool` 的 Releases 最新版并比对版本号；有新版显示「打开下载」下 DMG 手动安装。仓库私有/未发 Release 时接口 404，界面如实提示未找到公开版本，不假装最新。不自动下载安装（未签名自动更新会被 Gatekeeper 拦）。
+- DMG：electron-builder mac target 为 dmg+zip，产物名带版本号和架构，`npm run pack` 在 `release/` 生成 DMG（本地打包不发布）；`npm run dist` 额外发布到 GitHub Releases（需 GH_TOKEN）。
+- 发版流程：改代码 → `npm test` 全过 → 升版本号 → 打包真机验证 → 推 GitHub → 打 tag 发 Release 并上传 DMG。
+
+- 2026-12-21 改名：桌面源码文件夹 `camera-check` → `CameraTool`，GitHub 仓库 `CameraCheck` → `CameraTool`；热更新/原生 helper 路径、检查更新仓库名、package name 同步。appId 与数据目录不变（保权限与已连设备记录）。打包：`cd ~/Desktop/CameraTool && npm install && npm run pack && cp -R release/mac*/*.app ~/Desktop/ && open ~/Desktop/摄像头检测.app`（先 Cmd+Q）。

@@ -1,5 +1,17 @@
 <script setup>
 import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { APP_VERSION, checkForUpdate } from './update-check.js'
+const appVersion = APP_VERSION
+const updateChecking = ref(false), updateMsg = ref(''), updateUrl = ref('')
+async function checkUpdate() {
+  if (updateChecking.value) return
+  updateChecking.value = true; updateMsg.value = '正在检查更新…'; updateUrl.value = ''
+  try { const r = await checkForUpdate('CameraTool'); updateMsg.value = r.message; updateUrl.value = r.status === 'available' ? r.url : '' }
+  catch (e) { updateMsg.value = String(e?.message || e) }
+  finally { updateChecking.value = false }
+}
+function openUpdateDownload() { if (updateUrl.value) window.open(updateUrl.value, '_blank') }
+
 
 const devices = ref([])          // 所有可用 videoinput：iPhone连续互通/Action/Pocket/USB
 const rawCount = ref(0)          // 系统报告的 videoinput 总数（含无权限时无 deviceId 的占位项）
@@ -1507,7 +1519,8 @@ onBeforeUnmount(() => {
     </div>
   </div>
   <div v-else class="page" :class="{ 'is-fullscreen': isFullscreen }">
-    <h1>摄像头检测</h1>
+    <h1>摄像头检测 <small>v{{ appVersion }}</small> <button type="button" class="btn small" :disabled="updateChecking" @click="checkUpdate">{{ updateChecking ? '检查中…' : '检查更新' }}</button><button v-if="updateUrl" type="button" class="btn small" @click="openUpdateDownload">打开下载</button></h1>
+    <p v-if="updateMsg" class="status-line">{{ updateMsg }}</p>
 
 
     <div class="bar">
