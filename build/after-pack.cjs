@@ -2,6 +2,9 @@ const fs = require('fs');
 const path = require('path');
 
 const KEY = 'NSCameraUseContinuityCameraDeviceType';
+// 录制声音要麦克风授权：用途说明缺失时 macOS 不弹授权框、直接拒，录出来没声音。
+const MIC_KEY = 'NSMicrophoneUsageDescription';
+const MIC_TEXT = '摄像头检测录制视频时需要访问麦克风，把声音录进视频。';
 
 function collectInfoPlists(dir, out = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -28,6 +31,11 @@ function patchPlist(file) {
   } else {
     const closing = before.lastIndexOf('</dict>');
     after = `${before.slice(0, closing)}\t<key>${KEY}</key>\n\t<true/>\n${before.slice(closing)}`;
+  }
+
+  if (!after.includes(`<key>${MIC_KEY}</key>`)) {
+    const closing = after.lastIndexOf('</dict>');
+    after = `${after.slice(0, closing)}\t<key>${MIC_KEY}</key>\n\t<string>${MIC_TEXT}</string>\n${after.slice(closing)}`;
   }
 
   if (after !== before) fs.writeFileSync(file, after);
@@ -64,5 +72,5 @@ module.exports = async function afterPack(context) {
   }
 
   if (total === 0) throw new Error('afterPack 没找到任何 Info.plist');
-  console.log(`[after-pack] ${KEY}=true 已写入 ${total} 个 Info.plist（本次改动 ${changed} 个，主 App + Helper）`);
+  console.log(`[after-pack] ${KEY}=true + ${MIC_KEY} 已写入 ${total} 个 Info.plist（本次改动 ${changed} 个，主 App + Helper）`);
 };

@@ -18,14 +18,16 @@ const os2 = require('os')
 const extDist = process.env.CAMERA_RENDERER || path.join(os2.homedir(), 'Desktop', 'camera-check', 'renderer-dist', 'index.html')
 const bundledDist = path.join(__dirname, 'renderer-dist', 'index.html')
 function distFile() {
-  try {
-    if (fs.existsSync(extDist) && (!fs.existsSync(bundledDist) || fs.statSync(extDist).mtimeMs >= fs.statSync(bundledDist).mtimeMs - 2000)) return extDist
-  } catch {}
+  // 桌面源码界面只要存在就优先用它（热更新入口）；按 mtime 比新旧会在打包后
+  // 包内副本更新、桌面界面被判旧而失效。桌面 dist 不存在才退回包内界面。
+  try { if (fs.existsSync(extDist)) return extDist } catch {}
   return bundledDist
 }
 let hotTimer = null, hotSig = ''
 function watchHot() {
-  const sig = () => { try { const st = fs.statSync(extDist); return st.mtimeMs + ':' + st.size } catch { return '' } }
+  // 内容哈希判变：同步工具 touch 改 mtime 不触发整页重载，只有 index.html
+  // 内容真变（新 assets 已先同步、index.html 最后同步）才刷新，避免闪烁/白屏。
+  const sig = () => { try { return require('crypto').createHash('sha1').update(fs.readFileSync(extDist)).digest('hex') } catch { return '' } }
   hotSig = sig()
   const check = () => { const v = sig(); if (!v || v === hotSig) return; hotSig = v; clearTimeout(hotTimer);
     hotTimer = setTimeout(() => { for (const w of BrowserWindow.getAllWindows()) if (!w.isDestroyed()) w.webContents.reload() }, 600) }
@@ -91,6 +93,30 @@ ipcMain.handle('camera:request-permission', async () => {
         ? systemPreferences.getMediaAccessStatus('camera') : 'unknown',
       platform: process.platform,
       error: String(e && e.message ? e.message : e)
+    }
+  }
+})
+// 录制开始时触发：macOS 弹麦克风授权框。录制声音靠渲染进程单独打开麦克风并轨，
+// 没有这一步授权，getUserMedia(audio) 会被系统拒、录出来没声音。
+ipcMain.handle('camera:request-microphone', async (e) => {
+  const w = BrowserWindow.fromWebContents(e.sender)
+  if (w && !w.isDestroyed()) { w.show(); w.focus() }
+  if (process.platform !== 'darwin' || !systemPreferences.askForMediaAccess) {
+    return { granted: true, status: 'unknown', platform: process.platform }
+  }
+  try {
+    const granted = await systemPreferences.askForMediaAccess('microphone')
+    const status = systemPreferences.getMediaAccessStatus
+      ? systemPreferences.getMediaAccessStatus('microphone')
+      : (granted ? 'granted' : 'denied')
+    return { granted, status, platform: process.platform }
+  } catch (err) {
+    return {
+      granted: false,
+      status: systemPreferences.getMediaAccessStatus
+        ? systemPreferences.getMediaAccessStatus('microphone') : 'unknown',
+      platform: process.platform,
+      error: String(err && err.message ? err.message : err)
     }
   }
 })
@@ -206,11 +232,41 @@ ipcMain.handle('camera:scan-lan', async () => {
   }
 })
 
-// debug 模式：渲染进程把每轮变量原样发来，追加落盘到 userData/debug.log，不覆盖
+// 错误日志：debug 面板已关，界面不再展示每轮变量；只有错误提示/失败状态/未捕获异常
+// 追加落盘到 userData/debug.log。只追加写入：永不覆盖、永不清空、永不轮转改名。
+function debugLogFile() { return path.join(app.getPath('userData'), 'debug.log') }
+function appendDebugLog(line) {
+  const f = debugLogFile()
+  fs.mkdirSync(path.dirname(f), { recursive: true })
+  fs.appendFileSync(f, String(line) + '\n') // 只追加
+  return { file: f, size: fs.statSync(f).size }
+}
 ipcMain.handle('debug:log', (_e, line) => {
-  try { const f = path.join(app.getPath('userData'), 'debug.log'); fs.appendFileSync(f, String(line) + '\n'); return { ok: true, file: f } }
+  try { return { ok: true, ...appendDebugLog(line) } }
   catch (e) { return { ok: false, error: String(e && e.message ? e.message : e) } }
 })
+// 已连过的设备存 userData 文件，不存 localStorage：包内界面与桌面热更新界面
+// 页面来源不同，localStorage 分区隔离，换来源记录就消失。
+function knownFile() { return path.join(app.getPath('userData'), 'known-devices.json') }
+ipcMain.handle('known:load', () => {
+  try { const d = JSON.parse(fs.readFileSync(knownFile(), 'utf8')); return { ok: true, devices: d.devices || [], ignored: d.ignored || [] } }
+  catch { return { ok: true, devices: [], ignored: [] } }
+})
+ipcMain.handle('known:save', (_e, data) => {
+  try {
+    const f = knownFile(); fs.mkdirSync(path.dirname(f), { recursive: true })
+    fs.writeFileSync(f, JSON.stringify({ devices: (data?.devices || []).slice(0, 10), ignored: (data?.ignored || []).slice(-20) }))
+    return { ok: true }
+  } catch (e) { return { ok: false, error: String(e && e.message ? e.message : e) } }
+})
+ipcMain.handle('debug:info', () => {
+  const f = debugLogFile()
+  try { return { ok: true, file: f, size: fs.statSync(f).size } }
+  catch { return { ok: true, file: f, size: 0 } }
+})
+// 主进程自己的未捕获错误也进同一份日志，前台看不见的不能丢
+process.on('uncaughtException', e => { try { appendDebugLog(`${new Date().toLocaleString('zh-CN', { hour12: false })} [主进程未捕获错误] ${e && e.stack ? e.stack : e}`) } catch {} })
+process.on('unhandledRejection', e => { try { appendDebugLog(`${new Date().toLocaleString('zh-CN', { hour12: false })} [主进程未处理Promise拒绝] ${e && e.stack ? e.stack : e}`) } catch {} })
 
 // ===== 原生 AVFoundation 连续互通 helper =====
 // debug.log 实测：permissionState=granted 但 Chromium enumerateDevices raw=0，
@@ -245,8 +301,9 @@ function ensureWatch(bin) {
     }
   })
   let errText = ''
-  watchProc.stderr.on('data', d => { errText += d })
+  watchProc.stderr.on('data', d => { errText += d; try { appendDebugLog(`${new Date().toLocaleString('zh-CN', { hour12: false })} [原生watch helper] ${String(d).trim()}`) } catch {} })
   watchProc.on('exit', code => {
+    try { appendDebugLog(`${new Date().toLocaleString('zh-CN', { hour12: false })} [原生watch helper退出] code=${code} ${errText.trim()}`) } catch {}
     watchProc = null
     const fail = { ok: false, error: `watch helper 退出 code=${code} ${errText.trim()}`, devices: [] }
     const waiters = watchWaiters; watchWaiters = []

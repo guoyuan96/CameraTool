@@ -13,7 +13,8 @@
     "mac": {
       "extendInfo": {
         "NSCameraUsageDescription": "摄像头检测需要访问摄像头以预览画面。",
-        "NSCameraUseContinuityCameraDeviceType": true
+        "NSCameraUseContinuityCameraDeviceType": true,
+        "NSMicrophoneUsageDescription": "摄像头检测录制视频时需要访问麦克风，把声音录进视频。"
       },
       "target": "dmg",
       "icon": "build/icon.png",
@@ -55,7 +56,8 @@
     "build": "vite build",
     "dev": "vite",
     "pack": "vite build && bash scripts/build-native.sh && electron-builder",
-    "start": "vite build && electron ."
+    "start": "vite build && electron .",
+    "test": "node --test tests/*.test.mjs"
   },
   "version": "1.0.0"
 }

@@ -70,3 +70,46 @@ npm run pack     # electron-builder 打包（Mac dmg / Windows nsis，未签名�
 - 预览拖出独立窗口（含全屏）后关闭独立窗口，主窗口自动按拖出前的来源/设备/局域网地址恢复预览（设备未释放时间隔重试，Apple 走后台识别自动打开），不用再点「开始预览」；用户已在主窗点「停止」的，关独立窗不自动恢复。
 - 拿到画面即开始「打开相机时长」计时（参数行实时显示 HH:MM:SS），拖出/关独立窗回主窗算同一次打开、计时不清零；点「停止」结束并在状态行统计打开相机时长与录制总时长。录制时长参数行实时显示，录制按钮显示当前录制时长，独立窗录制秒数回报主窗同步，关窗时还在录的按最后秒数计入总时长。
 - 界面改动，热更新生效，不用打包。
+
+## 2026-12-21 来源/型号对应 + 已连过的设备一键连接
+- 来源与型号不是预先一一绑定：来源只是类别过滤器。系统枚举到的设备先按真实名字归类（iPhone/iPad/FaceTime/连续互通→Apple产品；海康/萤石/小米/监控等→监控摄像头；DJI/Action/Pocket/尼康/富士/佳能/索尼/GoPro/Insta360 等→相机；其余有线设备→USB摄像头），型号框只显示当前来源类别下正在预览、或该类别当前选中那台的真实名字，别的类别名字不进型号框；该类别没有设备就写「没有获取到任何设备」。无权限时名字拿不到、无法归类，点「获取权限」后逐台打开核对真实名字，只保留当前来源的。
+- 删「手动选择摄像头」下拉（与已连过的设备重复）：只保留已连过的设备一键连接，连接回执保留。
+- 「已连过的设备（N台）」从 Apple 来源下方挪到型号框旁边（所有来源都显示，兼容旧 camera-check-history 记录），型号框缩短为最长 280px。系统识别到带真实名字的设备、或成功打开预览的设备会记到本机（localStorage，只存名字/类别/deviceId，不存账号密码；局域网监控地址不记，避免存密码）。点一台 = 切到它的来源 + 发送权限请求 + 只连这一台，不拿同类别别的设备充数；它现在没插上/没宣告时明说，插上或 iPhone 宣告后自动连接这一台。设备 ≤4 台直接平铺按钮，5 台以上收进下拉列表选一台连接。正在预览的那台按钮高亮。
+- 界面改动，热更新生效，不用打包。
+
+## 2026-12-21 已连设备删除叉号 + USB 编号后缀不显示
+- 已连过的设备按钮右上角加叉号：鼠标悬停（或键盘聚焦）时出现，点叉删掉这条记录，不触发连接。删掉后设备还插着也不会被自动枚举马上记回来（忽略名单存 localStorage knownCamerasIgnored）；下次成功连接预览时才重新记。正在预览时删记录不影响当前画面。5 台以上下拉列表模式无叉号。
+- 「2K USB Camera (2bdf:028a)」与「2K USB Camera」是同一台：Chromium 枚举 USB 摄像头时在名字后附厂商:产品编号（2bdf=厂商编号、028a=产品编号），原生 AVFoundation 枚举不带后缀，此前因此记成两条。现界面（型号框/已连设备/状态行）只显示干净名字，编号拆成 vendorId/productId 连同 rawLabel 后台保留在记录里；旧记录加载时自动清洗合并成一条。匹配顺序 deviceId/uniqueID → 厂商+产品编号 → 干净名字，存储的 deviceId 过期也能靠编号找到当前设备打开。
+- 打开流后若首帧未出（videoWidth=0），等 loadedmetadata 再 play 一次，避免请求到了却无画面；型号/记录优先用枚举到的干净设备名，不用 track.label（可能是编号后缀或不透明标识）。
+- 界面改动，热更新生效，不用打包。
+
+## 2026-12-21 录制视频带声音
+- 根因：预览流只开视频轨（getUserMedia audio:false），录制直接录预览流，文件里根本没有音频轨；打包还缺 NSMicrophoneUsageDescription，系统不会弹麦克风授权框。
+- 修复：点「开始录制视频」时单独打开麦克风并把音频轨并进录制流（只进录制文件、不进预览，防回声）。选麦顺序：DJI 接收器 → 与当前摄像头同组（groupId 相同，如 iPhone/USB 摄像头自带麦）→ 系统默认输入；关回声消除/降噪/自动增益，保留领夹麦原声。状态行明说「录制中…声音来自：<麦克风名>」，保存后报「含声音/无声音」；麦克风被拒/没找到/静音时明说原因，绝不静默录无声。网络 MP4 自带声音时用自带的。原生连续互通（JPEG 帧）画面此前点录制会被拦，现画到 canvas 录制并同样补麦克风。
+- 主进程新增 camera:request-microphone（askForMediaAccess('microphone')），package.json 加 NSMicrophoneUsageDescription，after-pack 把用途说明写进主 App + 每个 Helper 的 Info.plist（audio-input entitlement 原已有）。这三处是主进程/打包改动，需打包一次后系统才弹麦克风「允许」框；界面热更新已同步，打包前若麦克风从未授权，点录制会明说先打包、只录无声画面，不硬开麦克风冒险。
+- 打包命令（先 Cmd+Q 完全退出旧 App）：`cd ~/Desktop/camera-check && npm install && npm run pack && cp -R release/mac*/*.app ~/Desktop/ && open ~/Desktop/摄像头检测.app`
+
+## 2026-12-21 录制编码回退
+- 点「开始录制视频」优先录 MP4（H.264+AAC，码率 8Mbps/128kbps）；若系统编码运行时失败（EncodingError），不用重新点：自动改用 WebM（VP9+Opus，再不行 VP8+Opus/WebM）继续录制，声音不中断，状态行会明说改用了哪种编码。失败的那一试不会存成 0 秒文件。录制超过 5 秒后编码出错，会保存已录到的部分并明说。
+- 界面改动，热更新生效，不用打包。
+
+## 2026-12-21 关 debug 面板，日志只写错误
+- 界面 debug 面板已删除，不再前台展示每秒枚举变量（功能已正常）；常规轮询/分辨率能力等变量也不再落盘，日志不再被每秒一行刷大。
+- 日志只写错误：任何点击/功能操作的错误提示（error 行）、失败类状态行（失败/出错/断开/无声音/打不开/未识别到等）、未捕获异常/Promise 拒绝、原生 helper 报错/退出、主进程未捕获错误，全部追加写入 `~/Library/Application Support/camera-check-v2/debug.log`；同一错误连发 10 秒内只记一次。局域网画面地址里的账号密码写日志前打码，不存明文。
+- 状态行下方显示日志文件路径和大小（每 15 秒刷新，写日志后即时更新），主进程支持后另有「清空日志」按钮；日志超过 5MB 自动轮转一份 debug.log.1。2026-12-21 已把旧 debug.log（约 453KB）清空，从零开始记。
+- 界面改动热更新生效、不用打包即可关面板+错误落盘+显示路径；日志大小/清空按钮/主进程错误落盘是主进程改动（debug:info/debug:clear），需打包一次后才显示大小和按钮，打包前只显示路径。打包命令（先 Cmd+Q 完全退出旧 App）：`cd ~/Desktop/camera-check && npm install && npm run pack && cp -R release/mac*/*.app ~/Desktop/ && open ~/Desktop/摄像头检测.app`
+
+## 2026-12-21 日志大小 0.00MB 格式 + 只追加
+- 状态行下日志行显示为「日志：~/Library/Application Support/camera-check-v2/debug.log 0.00MB」，大小统一 MB 两位小数（不再 B/KB 混排、不再缺大小）。
+- 大小在打开 App 时刷新一次（不再每 15 秒轮询）；之后每追加一行错误按字节数累加。旧主进程没有 debug:info IPC 时，界面直接读本机 debug.log 字节数（file:// 实测可读），热更新即可显示真实大小，不用打包；打包后的新主进程走 debug:info。
+- 日志只追加写入：删「清空日志」按钮与 debug:clear，删超 5MB 轮转改名，主进程只用 appendFileSync，永不覆盖/清空/改名。
+
+## 2026-12-21 界面热更新
+- 热更新机制在主进程：优先加载桌面源码 `~/Desktop/camera-check/renderer-dist/index.html`，2 秒轮询其内容哈希，界面构建产物同步后（assets 先、index.html 最后）自动刷新，不用打包；桌面 dist 不存在才退回包内界面。
+- 这次必须重新打包一次：运行中的旧 App 主进程没有/未启用这段热更新代码，源码里有也不生效。先 Cmd+Q 完全退出旧 App（点 X 只关窗口、旧进程还在，只 open 会唤回旧进程），不删桌面 App：`cd ~/Desktop/camera-check && npm install && npm run pack && cp -R release/mac*/*.app ~/Desktop/ && open ~/Desktop/摄像头检测.app`
+- 打包后改界面只同步 renderer-dist 自动刷新；只有主进程（main.js/preload.js/原生 helper）改动才再打包。
+
+## 2026-12-21 已连设备恢复 + 删提示
+- 「已连过的设备」改存主进程文件 `~/Library/Application Support/camera-check-v2/known-devices.json`（known:load/known:save），打开时与本机旧记录合并恢复；不再只靠 localStorage——包内界面与桌面热更新界面来源不同，localStorage 分区隔离，换来源记录就消失。已连设备行恒显示台数（0 台也显示），枚举到带真实名字的设备会自动记回。
+- 删提示：顶部三步说明、请求时间框、iPhone 连接提示框、日志路径行、红色错误行全部删除；错误只追加写入 debug.log，状态行保留。
+- 主进程/preload 改动，需与热更新一起打包一次（先 Cmd+Q）：`cd ~/Desktop/camera-check && npm install && npm run pack && cp -R release/mac*/*.app ~/Desktop/ && open ~/Desktop/摄像头检测.app`

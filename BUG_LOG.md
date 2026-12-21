@@ -107,3 +107,51 @@
   3. reconnectHistory(item)：一键重连——连续互通走原生（先查 nativeDevices，找不到再 nativeList，仍未宣告则提示「横放锁屏靠近 Mac」），普通摄像头走 WebRTC（按 label 匹配 deviceId）；点重连同时设 manualNativeId 进入手动模式防自动抢开。
   4. 模板 Apple 来源下加「已连过的设备（一键重连）」按钮行，onMounted 时 loadHistory。
 - 验证：vite build 通过。未验证：真机断开后点历史重连是否稳定、历史持久化跨重启是否生效。
+
+## 2026-12-21 来源/型号对不上感 + 手动选择与已连过设备重复
+- 现象：用户问来源与型号是不是不是一一对应、手动选择相机与已连过的设备是不是重复，要求型号框缩短、已连过设备挪到型号旁一键连接，设备少直接平铺、多了再用列表。
+- 根因：来源只是类别过滤、型号是该类别当前设备的真实名字，本就不是预绑一对一；桌面版刚加了「手动选择摄像头（2台）」下拉和「已连过的设备（一键重连）」两处，功能重复且都挤在 Apple 来源下方的连接回执区。另 syncModel 选中项未校验类别，存在型号框串到别的类别名字的可能。
+- 修复：syncModel 型号只认当前类别的预览/选中设备；删手动选择下拉、其 selectNativeDevice/manualNativeId 逻辑与下方已连过行（连接回执保留），删残留样式与「选一个」文案；已连过兼容旧 camera-check-history 记录合并显示；型号框 flex 0 1 280px；新增 knownDevices（localStorage knownCameras，上限 10 台）记录系统识别到/成功预览的设备，型号旁显示「已连过的设备（N台）」，≤4 台平铺按钮、≥5 台下拉；connectKnown 切来源+请求权限+锁定 preferredKnown 只连这一台（Apple 轮询/原生枚举、相机/USB、监控有线都认锁定），设备不在时明说并在插上/宣告后自动连（devicechange 枚举/Apple watch），手动切来源或点停止解除锁定。
+- 验证：vite build 通过；Electron 离屏 mock 截图 camera-known-devices-1120.png，DOM 核对已连过的设备（2台）两按钮、型号框宽 280px、无手动列表（mock 种子数据仅截图用，未进 App）。未验证：真机热刷新后已连过设备是否出现（需系统先识别到带名字的设备或成功预览一次）、点按钮一键连接 iPhone/USB 实测。
+
+## 2026-12-21 已连设备无删除入口 + 2K USB Camera 出现带编号重复条
+- 现象：已连过的设备删不掉；同一台 USB 摄像头出现「2K USB Camera」和带「(2bdf:028a)」后缀两条，用户问区别、为何要显示编号串。
+- 根因：Chromium enumerateDevices/track.label 给 USB 设备名附厂商:产品编号后缀（2bdf=厂商、028a=产品），原生枚举 localizedName 不带；knownDevices 按原始 label 去重，两边记成两条，型号框/状态行也带后缀。
+- 修复：cleanLabel/parseUsbIds 清洗显示名、编号存 vendorId/productId+rawLabel 后台保留；枚举/探测/adopt/remember/loadKnown 全链路清洗，loadKnown 合并旧重复条并保留各标识；preferredIn 匹配 deviceId→厂商+产品编号→干净名字，connectKnown 带齐标识；adopt 优先枚举干净名（实测 mock 抓到 track.label 为不透明标识会盖掉设备名并生成乱码记录），首帧未出等 loadedmetadata 再 play。已连按钮加 hover/focus 叉号 removeKnown + knownCamerasIgnored 忽略名单（自动枚举不记回、成功预览恢复），删记录不清当前画面。
+- 验证：vite build 通过；Electron 离屏 mock 种子含带后缀+不带后缀+iPhone，DOM 核对合并为 2 台、标签无编号、真实鼠标 hover 叉号 opacity=1（截图 camera-known-delete-hover-1120.png）；mock 枚举 label 带后缀且 deviceId 与存储不一致时点已连设备，靠厂商+产品编号匹配打开，getUserMedia 带 exact 新 deviceId，video 1280×720 有画面、型号框「2K USB Camera」、存储保留 vendorId=2bdf/productId=028a/rawLabel；点叉删 iPhone 后列表剩 1 台、忽略名单落盘。未验证：真机热刷新后重复条合并、hover 叉号实感、真 USB 摄像头点已连设备出画面。
+
+## 2026-12-21 录制视频没有声音
+- 现象：开始录制视频，录出来的文件没有声音。
+- 根因：videoConstraints 固定 audio:false，预览流只有视频轨；toggleRecord 直接拿预览流（或 canvas/网络画面流）喂 MediaRecorder，全程没有任何音频轨。另 package.json 缺 NSMicrophoneUsageDescription、主进程没有麦克风授权 IPC，即使界面开麦克风，macOS 也不会弹授权框。原生连续互通模式 stream 为 null，点录制还会被「先开始预览」误拦。
+- 修复：录制启动改 async，先组视频流（本地流/网络 video captureStream/网络图与原生帧 canvas），画面无音频轨时 acquireMic 单独开麦克风（主进程 askForMediaAccess('microphone') 授权 → getUserMedia audio 关回声消除/降噪/自动增益 → 枚举选麦 DJI 优先、同 groupId 次之、系统默认兜底），new MediaStream 合并视频+音频轨再录；mime 优先带音频编码的 mp4/webm。麦克风失败不静默：状态行/错误行明说原因并标「无声音」，成功明说声音来自哪支麦、保存报含声音。停止/切来源用 recordSeq 作废打开麦克风途中的录制启动；录制结束/出错停麦克风轨防泄漏；按钮加「打开麦克风…」禁用态防连点。main.js 加 camera:request-microphone、preload 加 requestMicrophone、package.json 加 NSMicrophoneUsageDescription、after-pack 同步写主 App+Helper。热更新兼容：旧主进程无此 IPC 时 invoke 抛错被捕获，已授权过才直开麦克风，未授权明说先打包一次，不硬开（缺用途说明有被系统拒/崩风险）。
+- 验证：vite build、node --check main/preload/after-pack 通过；Electron 假摄像头+假麦克风实测录 3 秒，状态行「录制中…声音来自：Fake Default Audio Input」，落盘文件 ffprobe 含 vp9 视频轨 + opus 音频轨（48kHz 双声道），volumedetect mean -17.5dB/max 0dB 有真实声音，截图 camera-record-audio-1120.png。实测中途抓到旧主进程 IPC 缺失导致录制直接失败，已修复并复测通过。未验证：真机打包后麦克风授权弹窗、DJI 接收器是否被优先选中、iPhone 原生画面录制带声、Mac 上 MP4 是否为 H.264+AAC。
+
+## 2026-12-21 录制 EncodingError + 存出 0 秒 MP4
+- 现象：状态行先报「录制已保存为 MP4（含声音），本次录制 00:00:00」，又报「录制出错：EncodingError」。
+- 根因：MediaRecorder.isTypeSupported('video/mp4;codecs=avc1,mp4a.40.2') 在 Mac 上返回 true 只代表宣称支持，运行时 H.264+AAC 编码仍可失败抛 EncodingError；失败后 onstop 照样触发，旧代码无条件把已有 chunks 存盘并报保存成功，于是 0 秒文件 + 错误两条一起出现。默认码率对 2K 画面也偏高，可能顶爆硬件编码器。
+- 修复：编码候选逐个试（MP4 → WebM VP9+Opus → VP8+Opus → WebM），去掉与首选同编码器的裸 video/mp4；videoBitsPerSecond 8Mbps、audioBitsPerSecond 128kbps；开录 5 秒内 onerror 或构造/启动同步抛错，丢弃这一试（其 onstop 不保存、不停麦克风、不计总时长，录制计时重置），自动换下一种编码继续录，状态行明说「MP4 编码失败（EncodingError），已自动改用 WebM(VP9) 继续录制…声音来自：…」；5 秒后出错则保存已录部分并明说。debug 日志记「录制编码出错/启动失败回退」含 mime/error/attempt。
+- 验证：vite build 通过；Electron 假摄像头+假麦克风、强制 MP4 MediaRecorder 抛 EncodingError 实测：状态行显示自动改用 WebM(VP9)，停止后「录制已保存为 WEBM（含声音），本次录制 00:00:03」，落盘 765036B，ffprobe vp9 3840×2160 + opus 48kHz，volumedetect mean -17.3dB/max 0dB，截图 camera-record-fallback-1120.png。未验证：真机 MP4 在 8Mbps 下是否直接成功、若回退 WebM 文件在用户播放器里是否可播。
+
+## 2026-12-21 debug 面板一直展示 + 日志每秒刷大
+- 现象：功能已正常，Apple 来源下 debug 面板仍每秒展示枚举变量，debug.log 已涨到约 453KB；用户要求关面板、清空日志，之后只把错误写进日志，并显示日志路径/大小。
+- 根因：debugOn 默认 true，dbg() 每轮 pollApple 枚举/判断/native枚举都显示+落盘，没有关闭和只记错误的机制；主进程 debug:log 只追加不轮转、不回大小，也没有清空入口。
+- 修复：删 debug 面板与 debugOn/debugLines；dbg() 改为只记带 error 或失败类标签，常规变量丢弃；新增 writeLog 统一落盘（10 秒同错去重、地址密码打码），watch(error) 与失败类 watch(status) 全进日志，另加 window error/unhandledrejection、onNativeLog/onNativeExit、主进程 uncaughtException/unhandledRejection 与 watch helper stderr/退出落盘。界面状态行下加日志路径+大小行（15 秒刷新），主进程新增 debug:info/debug:clear（清空含 .1 轮转文件）、debug:log 回传 size、超 5MB 轮转；旧主进程无新 IPC 时界面只显示默认路径、不显示大小和清空按钮，不报错。真机旧 debug.log 已清空（453147B→0）。
+- 验证：vite build、node --check main/preload 通过，构建产物无「Debug 变量」文案；Electron 离屏 mock：无 .debug-panel，Apple 轮询 2.5 秒只落 1 行状态日志（不再每秒刷），触发画面地址错误后日志含该错误且密码打码为 ***:***，日志行显示路径+大小，点清空后 0 B，截图 camera-no-debug-panel-1120.png。未验证：真机热刷新后 debug 面板是否消失、清空后日志是否只记新错误、打包后大小/清空按钮实感。
+
+## 2026-12-21 日志行没有大小
+- 现象：日志行只显示路径，没有「0.00MB」格式大小；用户要求日志只能追加写入、大小在打开 App 时刷新。
+- 根因：大小靠主进程 debug:info IPC，运行中的旧主进程没有这个 handler，logSize 一直 null 被 v-if 隐藏；格式还是 B/KB/MB 混排；另有「清空日志」按钮（writeFileSync 截断）和超 5MB 轮转改名，都不是只追加。
+- 修复：logSize 默认 0 恒显示、formatLogSize 统一 `(n/1048576).toFixed(2)+'MB'`；打开 App 时 refreshLogInfo 一次（删 15 秒轮询），优先 debug:info，旧主进程时界面 fetch file:// 本机 debug.log 读 byteLength（Electron 33 实测 file:// 页面可读 file://，preload 沙箱无 fs 不走 preload）；写日志后主进程回 size 用回的、没回按追加字节数累加。删清空按钮/clearLog/debugClear/debug:clear 与轮转，appendDebugLog 只 appendFileSync。
+- 验证：vite build、node --check main/preload 通过，构建产物无「清空日志」；Electron 离屏 mock（无 window.api 模拟旧主进程）打开即显示真实大小：文件 524288B 显示 0.50MB、0B 显示 0.00MB，截图 camera-log-size-1120.png。未验证：真机热刷新后日志行实感。
+
+## 2026-12-21 摄像头 App 没有热更新
+- 现象：用户指出摄像头 App 没热更新、要求重新 package。桌面源码 main.js 里已有 watchHot，但运行中的已打包 App 是旧主进程，热更新代码没进包，同步界面不刷新。
+- 根因另有两处隐患：distFile 按 mtime 比桌面/包内界面新旧，打包后包内副本更新会把桌面界面判旧、热更新失效；watchHot 用 mtime+size 判变，同步 touch 也整页重载。
+- 修复：桌面 renderer-dist 存在就优先加载（不存在才退回包内）；判变改 index.html 内容 sha1 哈希，内容不变不重载。README 写明这次打包一次装入、之后界面热更新、主进程改动才打包。
+- 验证：vite build、node --check main.js 通过；源码与构建产物同步桌面并回读字节一致。未验证：真机打包后改界面是否自动刷新。
+
+## 2026-12-21 已连设备没了 + debug 提示出现
+- 现象：已连过的设备消失，界面又出现 debug/提示内容，用户要求删提示。
+- 根因：已连设备只存 localStorage，包内界面与桌面热更新界面页面来源不同、存储分区隔离，切换加载来源后记录读不到；提示类元素（三步说明/请求框/连接提示/日志行/红字错误）还留在模板里。
+- 修复：known:load/known:save 主进程落盘 userData/known-devices.json，启动合并文件+旧 localStorage 并回写，已连行恒显示台数；删五处提示元素，错误只写 debug.log。
+- 验证：vite build、node --check main/preload 通过，构建产物无等待连接/三步说明文案；同步桌面回读字节一致。未验证：真机打包后已连设备是否恢复显示（旧记录若只在旧来源 localStorage 里，靠重新枚举自动记回）。
