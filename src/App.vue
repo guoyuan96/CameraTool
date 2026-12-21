@@ -2,6 +2,9 @@
 import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { APP_VERSION, checkForUpdate } from './update-check.js'
 const appVersion = APP_VERSION
+// 录制不取消（用户 2026-12-21 澄清：是功能做不好，不是不想录）。
+// 本地摄像头/iPhone 走原生 AVFoundation 硬件 H.264+AAC 直写 MP4；网络画面走 MediaRecorder 回退。
+const RECORDING_ENABLED = true
 const updateChecking = ref(false), updateMsg = ref(''), updateUrl = ref('')
 async function checkUpdate() {
   if (updateChecking.value) return
@@ -26,6 +29,13 @@ const checked = ref(false)       // 是否已枚举过一次（区分「还没�
 const permissionState = ref('unknown') // granted/denied/restricted/not-determined/unknown
 const actual = ref(null)         // 实际分辨率/帧率（track.getSettings）
 const measuredFps = ref(0)       // 实测帧率（数真实视频帧，不信标称值）
+// 对焦：能力打开时全量写 debug.log；支持 continuous 默认连续自动对焦，支持 manual 显示滑杆，支持 pointsOfInterest 可点画面对焦
+const focusModes = ref([])       // 设备支持的 focusMode 列表，空=不支持/定焦
+const focusMode = ref('')         // 当前模式 continuous/manual/single-shot
+const focusRange = ref(null)      // {min,max,step} 手动对焦距离范围
+const focusDistance = ref(0)
+const focusPoint = ref(null)      // 点画面对焦标记 {x,y} 百分比，短暂显示
+let focusPointTimer = null
 const mode = ref(new URLSearchParams(location.search).get('mode') === 'circle' ? 'circle' : 'normal') // normal=普通预览 circle=圆形头像；随时可切，与有没有预览/全屏/独立窗口无关
 const circleSize = ref(Math.min(480, Math.max(160, Number(new URLSearchParams(location.search).get('circleSize')) || 320))) // 圆形头像直径 px
 const mirror = ref(new URLSearchParams(location.search).get('mirror') === '1') // 镜像默认关，普通画面
@@ -37,6 +47,9 @@ const stageEl = ref(null)
 const isFullscreen = ref(false)
 const recording = ref(false)
 const startingRecord = ref(false) // 录制启动中（打开麦克风）：按钮禁用防连点
+const stoppingRecord = ref(false) // 原生录制保存中
+const nativeRecording = ref(false) // 原生 AVFoundation 录制中（预览帧由 helper 回送）
+let nativeRecordStarting = false // 录制启动中：预览 helper 被接管杀掉的 exit 不许误判断开
 const requestLog = ref('') // 获取权限按钮下方的文本框：只显示「时:分:秒 已发送请求」，每次点击更新秒数
 const recordSeconds = ref(0)
 const popoutActive = ref(false) // 独立窗口已打开：主窗四按钮经 IPC 控制独立窗画面
@@ -48,6 +61,16 @@ const popoutRecordSeconds = ref(0) // 独立窗回报的当前录制秒数，主
 const cameraSeconds = ref(0)
 const totalRecordSeconds = ref(0) // 本次打开相机期间录制总时长（已完成录制累加）
 const lastRecordSeconds = ref(0)  // 最近一次录制时长
+const recordBytes = ref(0) // 本次录制已落盘字节（流式 append 回报，1 小时约 2.7GB 不堆内存）
+const freeBytes = ref(0)   // 磁盘剩余字节（主进程 statfs 回报）
+const recoverOrphans = ref([]) // 上次断电/崩溃未完成录制清单，可恢复转 MP4
+const recoveringId = ref('')
+function formatBytes(n) {
+  const v = Number(n) || 0
+  if (v >= 1024 ** 3) return `${(v / 1024 ** 3).toFixed(2)}GB`
+  if (v >= 1024 ** 2) return `${(v / 1024 ** 2).toFixed(1)}MB`
+  return `${Math.round(v / 1024)}KB`
+}
 let cameraTimer = null, cameraStartedAt = 0, cameraSessionActive = false
 let recordStartedAt = 0
 let popoutWasRunning = false, popoutStoppedByUser = false, resumingFromPopout = false
@@ -100,7 +123,7 @@ function endCameraSession() {
 }
 function statsText(stats) {
   if (!stats) return ''
-  return `打开相机 ${formatDuration(stats.camera)}，录制共 ${formatDuration(stats.record)}。`
+  return RECORDING_ENABLED ? `打开相机 ${formatDuration(stats.camera)}，录制共 ${formatDuration(stats.record)}。` : `打开相机 ${formatDuration(stats.camera)}。`
 }
 const windowMode = ref(false)   // 窗口模式：预览占满应用窗口，应用窗口贴合屏幕工作区（不遮菜单栏/Dock）
 // 监控摄像头走局域网：画面地址（MJPEG/快照图/MP4）、扫描到的局域网设备、当前网络画面类型
@@ -129,7 +152,7 @@ const nativeConnected = ref(null) // 连接回执：最近一次检测到的连�
 // 任何点击/功能操作的错误提示（error 行、失败类状态行、未捕获异常、原生 helper 报错）
 // 全部追加落盘到 debug.log（只追加，永不覆盖/清空/轮转），界面只在状态行下显示日志路径和大小。
 // 大小统一 0.00MB 格式，打开 App 时刷新一次；之后每追加一行按字节数累加，不再轮询读文件。
-const logFile = ref('~/Library/Application Support/camera-check-v2/debug.log')
+const logFile = ref('~/Library/Application Support/CameraTool/logs/debug.log')
 const logSize = ref(0) // 字节；打开 App 时 refreshLogInfo 刷新为真实大小
 function formatLogSize(n) {
   return `${((n || 0) / 1024 / 1024).toFixed(2)}MB`
@@ -166,7 +189,7 @@ async function refreshLogInfo() {
   try {
     const home = decodeURIComponent(location.pathname).match(/^(\/(?:Users|home)\/[^/]+)\//)?.[1]
     if (!home) return
-    const resp = await fetch('file://' + home + '/Library/Application%20Support/camera-check-v2/debug.log', { cache: 'no-store' })
+    const resp = await fetch('file://' + home + '/Library/Application%20Support/CameraTool/logs/debug.log', { cache: 'no-store' })
     logSize.value = resp.ok ? (await resp.arrayBuffer()).byteLength : 0
   } catch { logSize.value = 0 } // 文件还不存在 = 0.00MB
 }
@@ -177,6 +200,7 @@ watch(status, v => {
 })     // 无权限时已逐台核对过真实名字的设备，避免每秒重复打开错来源摄像头
 let snapshotTimer = null
 let recordDrawTimer = null
+let recordScaleTimer = null
 
 let stream = null
 let currentDeviceId = '' // 当前预览流的 deviceId，避免重复打开同一台摄像头导致连续互通闪断
@@ -184,8 +208,11 @@ let frameCount = 0, fpsTimer = null, rvfcId = null
 let refreshPromise = null
 let openSeq = 0 // 切来源/停止时递增，旧来源未完成的打开结果一律作废，不串台、不卡按钮
 let recorder = null, recordChunks = [], recordTimer = null
+let recordStreamId = null, recordAppendQueue = Promise.resolve(), recordPendingBytes = 0 // 流式落盘会话+串行队列+背压计数
 let micStream = null // 录制专用麦克风流：只进录制文件，不进预览（预览 video 已 muted，防回声）
 let recordSeq = 0 // 停止/切来源时递增，麦克风打开途中被停止则作废这次录制
+let nativeRecordRestore = null // 原生录制前的预览状态，停录后按原样恢复
+let nativeRecordAudioLabel = ''
 
 const CATEGORY_LABELS = {
   apple: 'Apple产品',
@@ -296,7 +323,7 @@ async function loadKnownFromFile() {
 function saveKnown() {
   // 主进程落盘 userData/known-devices.json：localStorage 按页面来源分区，
   // 包内界面与桌面热更新界面来源不同，只存 localStorage 换来源已连设备就没了。
-  window.api?.knownSave?.({ devices: knownDevices.value.slice(0, 10), ignored: ignoredKnown.value }).catch(() => {})
+  window.api?.knownSave?.(JSON.parse(JSON.stringify({ devices: knownDevices.value.slice(0, 10), ignored: ignoredKnown.value }))).catch(() => {}) // Vue 响应式代理不能走 IPC 克隆，先转普通对象
   try { localStorage.setItem('knownCameras', JSON.stringify(knownDevices.value.slice(0, 10))) } catch {}
   try {
     localStorage.setItem('camera-check-history', JSON.stringify(knownDevices.value.slice(0, 20).map(d => ({
@@ -378,8 +405,9 @@ function syncSelection() {
 }
 
 // 枚举结果 → 状态行文案。区分：无设备 / 已授权但该类别无设备 / 有设备未授权
+function markPreviewSuccess(text) { error.value = ''; status.value = text }
 function setStatusFromDevices() {
-  if (running.value) { status.value = `预览中：${selected.value?.label || actual.value?.label || '摄像头'}`; return }
+  if (running.value) { markPreviewSuccess(`预览中：${selected.value?.label || actual.value?.label || '摄像头'}`); return }
   const total = devices.value.length
   if (total === 0) {
     if (rawCount.value > 0 && permissionState.value !== 'granted') {
@@ -396,6 +424,8 @@ function setStatusFromDevices() {
 
 // getUserMedia 失败按原因给状态行，绝不静默清空
 function reportMediaError(e, action) {
+  // 竞态：已有画面时，旧打开尝试的迟到失败只记日志，绝不覆盖成功状态
+  if (running.value && (stream || nativeRunning.value || networkMode.value)) { writeLog('迟到打开失败已忽略', { action, error: e?.name || String(e?.message || e) }); return }
   const name = e?.name || ''
   if (name === 'NotAllowedError' || name === 'SecurityError') {
     permissionState.value = 'denied'
@@ -439,6 +469,7 @@ async function adoptStream(newStream, device) {
     }
   }
   await upgradeToHighest(track)
+  await setupFocus(track)
   if (fpsTimer) { clearInterval(fpsTimer); fpsTimer = null }
   if (rvfcId && videoEl.value?.cancelVideoFrameCallback) videoEl.value.cancelVideoFrameCallback(rvfcId)
   rvfcId = null
@@ -466,7 +497,7 @@ async function adoptStream(newStream, device) {
   rememberDevice(device?.rawLabel || track.label || actual.value.label, actual.value.type, currentDeviceId, true, device || {})
   pendingKnownConnect.value = false
   syncModel()
-  status.value = `预览中：${device?.label || actual.value.label || '摄像头'}`
+  markPreviewSuccess(`预览中：${device?.label || actual.value.label || '摄像头'}`)
   startFpsMeter()
 }
 
@@ -478,6 +509,78 @@ function videoConstraints(deviceId) {
   const video = { width: { ideal: 3840 }, height: { ideal: 2160 } }
   if (deviceId) video.deviceId = { exact: deviceId }
   return { audio: false, video }
+}
+
+
+// ===== 对焦 =====
+// 打开摄像头后把 getCapabilities 全量（focus/zoom/分辨率等）+ getSettings 写 debug.log，
+// 这样海康这类 USB 摄像头到底支不支持自动/手动对焦、实际跑哪档分辨率，日志里一眼能查。
+function logCapabilities(track) {
+  try {
+    const caps = track?.getCapabilities ? track.getCapabilities() : {}
+    const st = track?.getSettings ? track.getSettings() : {}
+    const { deviceId, groupId, ...settings } = st || {}
+    writeLog('摄像头能力', { label: track?.label || '', capabilities: caps, settings })
+    return caps || {}
+  } catch (e) {
+    writeLog('摄像头能力读取失败', { label: track?.label || '', error: e?.name || String(e?.message || e) })
+    return {}
+  }
+}
+async function applyFocus(constraint, label) {
+  const track = stream?.getVideoTracks?.()[0]
+  if (!track?.applyConstraints) return false
+  try {
+    await track.applyConstraints({ advanced: [constraint] })
+    const st = track.getSettings ? track.getSettings() : {}
+    if (st.focusMode) focusMode.value = st.focusMode
+    if (typeof st.focusDistance === 'number') focusDistance.value = st.focusDistance
+    writeLog('对焦设置', { label: track.label || '', action: label, constraint, settings: { focusMode: st.focusMode || '', focusDistance: st.focusDistance ?? null, width: st.width || 0, height: st.height || 0 } })
+    return true
+  } catch (e) {
+    writeLog('对焦设置失败', { label: track.label || '', action: label, constraint, error: e?.name || String(e?.message || e) })
+    return false
+  }
+}
+// 支持 continuous 就默认开连续自动对焦；只有 single-shot 就触发一次；都不支持（定焦）如实记日志不假装
+async function setupFocus(track) {
+  focusModes.value = []; focusMode.value = ''; focusRange.value = null; focusPoint.value = null
+  const caps = logCapabilities(track)
+  const modes = Array.isArray(caps.focusMode) ? caps.focusMode : []
+  focusModes.value = modes
+  if (caps.focusDistance && typeof caps.focusDistance.max === 'number') {
+    focusRange.value = { min: caps.focusDistance.min ?? 0, max: caps.focusDistance.max, step: caps.focusDistance.step || 0.01 }
+    const st = track.getSettings ? track.getSettings() : {}
+    focusDistance.value = typeof st.focusDistance === 'number' ? st.focusDistance : focusRange.value.min
+  }
+  if (modes.includes('continuous')) await applyFocus({ focusMode: 'continuous' }, '默认连续自动对焦')
+  else if (modes.includes('single-shot')) await applyFocus({ focusMode: 'single-shot' }, '单次自动对焦')
+  else writeLog('对焦不支持', { label: track?.label || '', focusMode: modes, hint: '设备未报告对焦能力，可能是定焦镜头，软件无法对焦，只能调距离/擦镜头/补光' })
+}
+async function setAutoFocus() { await applyFocus({ focusMode: 'continuous' }, '手动开启连续自动对焦') }
+async function setManualFocus() {
+  if (!focusRange.value) return
+  await applyFocus({ focusMode: 'manual', focusDistance: Number(focusDistance.value) }, '手动对焦滑杆')
+}
+// 点画面对焦：坐标归一化 0-1（镜像时 x 翻转对应真实画面），设备支持 pointsOfInterest 才下发
+async function onFrameClick(e) {
+  if (!running.value || nativeRunning.value || networkMode.value) return
+  if (e.target.closest('.fs-btn')) return
+  const track = stream?.getVideoTracks?.()[0]
+  const caps = track?.getCapabilities ? track.getCapabilities() : {}
+  if (!caps.pointsOfInterest) return
+  const rect = e.currentTarget.getBoundingClientRect()
+  if (!rect.width || !rect.height) return
+  let x = (e.clientX - rect.left) / rect.width
+  const y = (e.clientY - rect.top) / rect.height
+  if (mirror.value) x = 1 - x
+  x = Math.min(1, Math.max(0, x))
+  const yy = Math.min(1, Math.max(0, y))
+  focusPoint.value = { x: (e.clientX - rect.left) / rect.width * 100, y: yy * 100 }
+  if (focusPointTimer) clearTimeout(focusPointTimer)
+  focusPointTimer = setTimeout(() => { focusPoint.value = null }, 1200)
+  const mode = focusModes.value.includes('continuous') ? 'continuous' : (focusModes.value.includes('single-shot') ? 'single-shot' : null)
+  await applyFocus(mode ? { focusMode: mode, pointsOfInterest: [{ x, y: yy }] } : { pointsOfInterest: [{ x, y: yy }] }, '点画面对焦')
 }
 
 // 打开后按 track 能力再核一遍：能力上限明显高于当前档时 applyConstraints 升到最高档。
@@ -551,6 +654,7 @@ async function refreshDevices(opts = {}) {
       return list.length > 0
     } catch (e) {
       syncModel()
+      if (running.value) { writeLog('枚举失败已忽略(预览中)', { error: e?.name || String(e?.message || e) }); return true }
       error.value = `枚举摄像头失败：${e?.name || e?.message || e}`
       status.value = '枚举摄像头失败，原因见上一行；连接好设备后点「开始预览」重试。'
       return false
@@ -575,10 +679,14 @@ async function nativeList() {
   try { const r = await window.api?.nativeList?.(); return r || { ok:false, error:'native 接口未加载', devices:[] } }
   catch(e){ return { ok:false, error:String(e?.message||e), devices:[] } }
 }
+let nativeStartingId = ''
 async function startNative(dev) {
   if (nativeRunning.value && nativeId.value === dev.uniqueID) return true
-  const r = await window.api?.nativeStart?.(dev.uniqueID)
-  if (!r?.ok) { error.value = `原生连续互通打开失败：${r?.error||'helper 未响应'}`; status.value = error.value; return false }
+  if (nativeStartingId === dev.uniqueID) return true // 恢复预览与轮询并发启动同一设备，只起一个 helper，免得互相杀
+  nativeStartingId = dev.uniqueID
+  let r
+  try { r = await window.api?.nativeStart?.(dev.uniqueID) } finally { if (nativeStartingId === dev.uniqueID) nativeStartingId = '' }
+  if (!r?.ok) { if (running.value) { writeLog('原生打开迟到失败已忽略', { error: r?.error || '' }); return false } error.value = `原生连续互通打开失败：${r?.error||'helper 未响应'}`; status.value = error.value; return false }
   nativeRunning.value = true; nativeId.value = dev.uniqueID; running.value = true
   appleRecognized.value = true
   rememberDevice(dev.label, 'apple', dev.uniqueID, true, dev) // 记录到「已连过的设备」，下次一键连接
@@ -615,7 +723,7 @@ async function pollApple() {
       appleRecognized.value = true
       syncModel()
       if (running.value && currentDeviceId === target.deviceId) {
-        status.value = `预览中：${target.label}`
+        markPreviewSuccess(`预览中：${target.label}`)
       } else if (appleAutoOpen.value && !starting.value) {
         error.value = ''
         status.value = `已识别到 iPhone 互联摄像头「${target.label}」，正在自动打开…`
@@ -628,8 +736,9 @@ async function pollApple() {
     }
     // Chromium 枚举不到（debug 实测 raw=0）时走原生 AVFoundation DiscoverySession
     const nat = await nativeList()
-    dbg('native枚举', { ok: nat.ok, error: nat.error || '', auth: nat.auth, optIn: nat.optIn, bundleId: nat.bundleId, waitedMs: nat.waitedMs, connectedEvents: nat.connectedEvents, defaultContinuity: nat.defaultContinuity, devices: (nat.devices||[]).map(d=>({label:d.label,isContinuity:d.isContinuity,isConnected:d.isConnected,modelID:d.modelID})) })
+    dbg('native枚举', { ok: nat.ok, error: nat.error || '', auth: nat.auth, optIn: nat.optIn, bundleId: nat.bundleId, waitedMs: nat.waitedMs, connectedEvents: nat.connectedEvents, defaultContinuity: nat.defaultContinuity, devices: (nat.devices||[]).map(d=>({label:d.label,isContinuity:d.isContinuity,isConnected:d.isConnected,modelID:d.modelID,position:d.position,deviceType:d.deviceType,activeFormat:d.activeFormat})) })
     nativeDevices.value = nat.devices || []
+    for (const d of nat.devices || []) if (d.isContinuity) writeLog('iPhone镜头信息', { label: d.label, modelID: d.modelID, position: d.position || '', deviceType: d.deviceType || '', activeFormat: d.activeFormat || null, maxWidth: d.maxWidth || 0, maxHeight: d.maxHeight || 0 })
     for (const d of nat.devices || []) if (d.isContinuity && d.label) rememberDevice(d.label, 'apple', d.uniqueID || '', false, d)
     const ndev = (nat.devices||[]).find(d => d.isContinuity &&
       (!preferredKnown || preferredKnown.type !== 'apple' ||
@@ -640,7 +749,7 @@ async function pollApple() {
       nativeConnected.value = ndev.isConnected
         ? { label: ndev.label, modelID: ndev.modelID, uniqueID: ndev.uniqueID, isConnected: true }
         : null
-      if (nativeRunning.value && nativeId.value === ndev.uniqueID) { status.value = `预览中：${ndev.label}（原生 AVFoundation）`; return }
+      if (nativeRunning.value && nativeId.value === ndev.uniqueID) { markPreviewSuccess(`预览中：${ndev.label}（原生 AVFoundation）`); return }
       if (appleAutoOpen.value && !starting.value) { await startNative(ndev); return }
       status.value = `已识别到 iPhone 互联摄像头「${ndev.label}」（原生枚举，Chromium 列表为空），点「获取权限」或「开始预览」打开。`
       return
@@ -688,7 +797,7 @@ async function pollApple() {
     }
   } catch (e) {
     dbg('pollApple失败', { error: e?.name || '', message: e?.message || String(e), stack: String(e?.stack || '').slice(0, 500) })
-    status.value = `查系统摄像头列表失败：${e?.name || ''} ${e?.message || e}`
+    if (!running.value) status.value = `查系统摄像头列表失败：${e?.name || ''} ${e?.message || e}`
   } finally { applePolling = false }
 }
 function startAppleWatch() {
@@ -745,7 +854,7 @@ async function openByCategory() {
       : (filtered.value.find(d => d.hasLabel) || null)
     if (target) {
       if (running.value && currentDeviceId === target.deviceId) {
-        status.value = `已在预览中：${target.label}（不用重复点）`
+        markPreviewSuccess(`已在预览中：${target.label}（不用重复点）`)
         syncModel()
         return true
       }
@@ -938,7 +1047,7 @@ async function connectKnown(d) {
   pendingKnownConnect.value = true
   if (running.value && actual.value?.label === d.label && actual.value?.type === d.type) {
     pendingKnownConnect.value = false
-    status.value = `已在预览中：${d.label}（不用重复点）`
+    markPreviewSuccess(`已在预览中：${d.label}（不用重复点）`)
     return
   }
   if (category.value !== d.type) {
@@ -974,10 +1083,15 @@ function onCategoryChange(keepPreferred = false) {
 
 function stopStream(manual = false) {
   recordSeq++
+  if (nativeRecording.value) { // 停预览/切来源先让主进程收尾 MP4，不丢已录部分
+    nativeRecording.value = false; recording.value = false
+    window.api?.recordNativeStop?.().then(r => writeLog('原生录制随停止预览收尾', r || {})).catch(e => writeLog('原生录制收尾失败', { error: String(e?.message || e) }))
+  }
   stopNative()
   if (manual) { nativeConnected.value = null } // 手动停止：清连接回执
   if (snapshotTimer) { clearInterval(snapshotTimer); snapshotTimer = null }
   if (recordDrawTimer) { clearInterval(recordDrawTimer); recordDrawTimer = null }
+            if (recordScaleTimer) { clearInterval(recordScaleTimer); recordScaleTimer = null }
   networkMode.value = ''
   networkUrl.value = ''
   networkHost.value = ''
@@ -992,6 +1106,7 @@ function stopStream(manual = false) {
   currentDeviceId = ''
   actual.value = null
   measuredFps.value = 0
+  focusModes.value = []; focusMode.value = ''; focusRange.value = null; focusPoint.value = null
   syncModel()
   if (manual) status.value = '已停止预览。'
 }
@@ -1134,6 +1249,16 @@ async function resumeAfterPopoutClosed(wasRunning, wasRecording) {
 // 录制声音：预览流只有视频轨（videoConstraints audio:false），录制时单独打开麦克风并轨。
 // 选麦顺序：DJI 接收器（领夹麦，离嘴最近）→ 与当前摄像头同组（groupId 相同，如 iPhone/USB 摄像头自带麦）→ 系统默认输入。
 // 原生连续互通画面是 JPEG 帧、没有音频轨，同样靠这里补麦克风。
+
+function pickMicInput(inputs, videoGroup) {
+  const list = (inputs || []).filter(d => d && d.deviceId)
+  const dji = list.find(d => /dji|大疆|mic\s*mini|wireless\s*mic|receiver|\brx\b/i.test(d.label || ''))
+  if (dji) return { device: dji, reason: 'DJI接收器优先' }
+  const sameGroup = videoGroup ? list.find(d => d.groupId === videoGroup) : null
+  if (sameGroup) return { device: sameGroup, reason: '无DJI接收器，摄像头/iPhone麦克风兜底' }
+  return { device: null, reason: '无DJI接收器和同组麦克风，系统默认兜底' }
+}
+
 async function acquireMic() {
   // 主进程先走 macOS 麦克风授权（askForMediaAccess('microphone')）；旧版主进程无此接口时
   // 直接 getUserMedia 触发系统弹窗（需打包带 NSMicrophoneUsageDescription）。
@@ -1156,33 +1281,35 @@ async function acquireMic() {
       return { error: why }
     }
   }
-  const audio = { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+  const audio = { echoCancellation: false, noiseSuppression: false, autoGainControl: false, sampleRate: { ideal: 48000 } }
   let first = null
   try {
-    first = await navigator.mediaDevices.getUserMedia({ audio, video: false })
-    const curTrack = first.getAudioTracks()[0]
-    const curId = curTrack?.getSettings?.().deviceId || ''
-    let chosen = null
-    try {
-      const inputs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput' && d.deviceId)
-      const videoGroup = stream?.getVideoTracks?.()[0]?.getSettings?.().groupId || ''
-      chosen = inputs.find(d => /dji/i.test(d.label || ''))
-        || (videoGroup ? inputs.find(d => d.groupId === videoGroup) : null)
-        || null
-    } catch { /* 枚举失败就用系统默认那支 */ }
-    if (chosen && chosen.deviceId !== curId) {
+    // 先枚举再选：DJI 接收器第一，摄像头/iPhone 麦只兜底。旧逻辑先开系统默认（常是
+    // Default - 2K USB Camera-Audio）再找 DJI，DJI 标签不含 dji 或 exact 打开失败时
+    // 静默保留默认，用户看到的就是摄像头麦。现在候选/选择/失败原因全写日志。
+    let inputs = []
+    try { inputs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput' && d.deviceId) } catch (e) { writeLog('录制麦克风枚举失败', { error: e?.name || String(e?.message || e) }) }
+    const videoGroup = stream?.getVideoTracks?.()[0]?.getSettings?.().groupId || ''
+    const picked = pickMicInput(inputs, videoGroup)
+    writeLog('录制麦克风选择', { inputs: inputs.map(d => cleanLabel(d.label || '') || '(无标签)'), chosen: picked.device ? cleanLabel(picked.device.label || '') : '系统默认', reason: picked.reason })
+    let pickError = ''
+    if (picked.device) {
       try {
-        const picked = await navigator.mediaDevices.getUserMedia({ audio: { ...audio, deviceId: { exact: chosen.deviceId } }, video: false })
-        first.getTracks().forEach(t => t.stop())
-        first = picked
-      } catch { /* 选中的麦打开失败，保留系统默认那支，不让录制没声音 */ }
+        first = await navigator.mediaDevices.getUserMedia({ audio: { ...audio, deviceId: { exact: picked.device.deviceId } }, video: false })
+      } catch (e) {
+        pickError = `${cleanLabel(picked.device.label || '')} 打开失败（${e?.name || e?.message || e}）`
+        writeLog('录制麦克风优先设备打开失败', { chosen: cleanLabel(picked.device.label || ''), error: e?.name || String(e?.message || e) })
+      }
     }
+    if (!first) first = await navigator.mediaDevices.getUserMedia({ audio, video: false })
     const track = first.getAudioTracks()[0]
     if (!track || track.readyState !== 'live') {
       first.getTracks().forEach(t => t.stop())
       return { error: '麦克风打开了但没有可用音频轨（设备可能已断开）' }
     }
-    return { stream: first, label: cleanLabel(track.label || '') || '麦克风', muted: !!track.muted }
+    const actual = cleanLabel(track.label || '') || '麦克风'
+    writeLog('录制麦克风实际来源', { actual, reason: picked.reason, pickError, sampleRate: track.getSettings?.().sampleRate || 0, channelCount: track.getSettings?.().channelCount || 0 })
+    return { stream: first, label: pickError ? `${actual}（${pickError}，已兜底）` : actual, muted: !!track.muted }
   } catch (e) {
     if (first) first.getTracks().forEach(t => t.stop())
     const why = e?.name === 'NotAllowedError' ? '麦克风权限被拒绝：到「系统设置 → 隐私与安全性 → 麦克风」打开「摄像头检测」后再录'
@@ -1196,8 +1323,137 @@ function stopMic() {
   if (micStream) { micStream.getTracks().forEach(t => { t.onended = null; t.stop() }); micStream = null }
 }
 
+function recordSize(width, height) {
+  const scale = Math.min(1, 1920 / (width || 1920), 1080 / (height || 1080))
+  return { width: Math.max(2, Math.floor((width || 1280) * scale / 2) * 2), height: Math.max(2, Math.floor((height || 720) * scale / 2) * 2) }
+}
+async function refreshRecoverList() {
+  try { const r = await window.api?.recordRecoverList?.(); if (r?.ok) { recoverOrphans.value = r.orphans || []; if (r.freeBytes) freeBytes.value = r.freeBytes } } catch {}
+}
+async function recoverRecording(o) {
+  if (recoveringId.value) return
+  recoveringId.value = o.id; status.value = `正在恢复未完成录制（${formatBytes(o.bytes)}）并转 MP4…`
+  try {
+    const r = await window.api.recordRecover({ id: o.id })
+    if (r?.ok) { error.value = ''; status.value = `未完成录制已恢复为 MP4：${r.file}` }
+    else { error.value = r?.error || '恢复失败'; status.value = `${error.value}${r?.file ? ` 文件：${r.file}` : ''}` }
+  } catch (e) { error.value = `恢复失败：${e?.message || e}`; status.value = error.value }
+  recoveringId.value = ''; refreshRecoverList()
+}
+async function discardRecording(o) {
+  try { await window.api?.recordRecoverDiscard?.({ id: o.id }) } catch {}
+  status.value = '未完成录制已丢弃。'; refreshRecoverList()
+}
+
+// 原生录制选麦：只枚举选标签（DJI 第一），不打开 Chromium 麦克风流，
+// 真正采集由 AVFoundation helper 按名字匹配同名设备。
+async function chooseMicLabel() {
+  if (window.api?.requestMicrophone) {
+    let r = null
+    try { r = await window.api.requestMicrophone() } catch { r = null }
+    if (r && !r.granted) return { error: r.status === 'denied' || r.status === 'restricted'
+      ? '麦克风权限被拒绝：到「系统设置 → 隐私与安全性 → 麦克风」打开「摄像头检测」后再录'
+      : `麦克风权限未获得（状态 ${r.status || 'unknown'}）` }
+  }
+  let inputs = []
+  try { inputs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput' && d.deviceId) } catch (e) { writeLog('录制麦克风枚举失败', { error: e?.name || String(e?.message || e) }) }
+  const videoGroup = stream?.getVideoTracks?.()[0]?.getSettings?.().groupId || ''
+  const picked = pickMicInput(inputs, videoGroup)
+  const label = picked.device ? cleanLabel(picked.device.label || '').replace(/^Default - /, '') : ''
+  writeLog('录制麦克风选择', { inputs: inputs.map(d => cleanLabel(d.label || '') || '(无标签)'), chosen: label || '系统默认', reason: picked.reason, native: true })
+  return { label, reason: picked.reason }
+}
+
+async function restorePreviewAfterNativeRecord() {
+  const r = nativeRecordRestore; nativeRecordRestore = null
+  nativeRunning.value = false; nativeFrame.value = ''
+  if (!r) return ''
+  try {
+    if (r.wasNative && r.nativeId) {
+      const ok = await startNative({ uniqueID: r.nativeId, label: r.label, maxWidth: actual.value?.width || 0, maxHeight: actual.value?.height || 0 })
+      return ok ? '' : '预览恢复失败，点「开始预览」重试。'
+    }
+    if (r.selectedId) {
+      const ok = await openDevice(r.selectedId)
+      return ok ? '' : '预览恢复失败，点「开始预览」重试。'
+    }
+  } catch (e) { writeLog('录制后恢复预览失败', { error: String(e?.message || e) }); return '预览恢复失败，点「开始预览」重试。' }
+  return ''
+}
+
+async function startNativeRecord() {
+  const mic = await chooseMicLabel()
+  if (mic.error) { error.value = mic.error; status.value = mic.error; return }
+  const wasNative = nativeRunning.value
+  nativeRecordRestore = { wasNative, nativeId: nativeId.value, selectedId: selectedId.value, label: actual.value?.label || selected.value?.label || '' }
+  const cameraLabel = actual.value?.label || selected.value?.label || ''
+  const cameraUniqueID = wasNative ? nativeId.value : ''
+  // 录制 helper 独占摄像头：先停 Chromium 预览流/原生预览 helper，录制期间 helper 回送预览帧
+  if (stream) { stream.getTracks().forEach(t => { t.onended = null; t.stop() }); stream = null }
+  if (videoEl.value) videoEl.value.srcObject = null
+  if (fpsTimer) { clearInterval(fpsTimer); fpsTimer = null }
+  if (rvfcId && videoEl.value?.cancelVideoFrameCallback) videoEl.value.cancelVideoFrameCallback(rvfcId)
+  rvfcId = null; currentDeviceId = ''
+  nativeRecordStarting = true
+  if (wasNative) window.api?.nativeStop?.().catch(() => {})
+  nativeRunning.value = true // 模板切到 helper 回送的 JPEG 预览帧，画面不停
+  nativeFrameCount = 0
+  fpsTimer = setInterval(() => { measuredFps.value = nativeFrameCount; nativeFrameCount = 0 }, 1000)
+  status.value = '正在启动原生录制…'
+  const r = await window.api.recordNativeStart({ cameraLabel, cameraUniqueID, micLabel: mic.label || '-' })
+  nativeRecordStarting = false
+  if (!r?.ok) {
+    writeLog('原生录制启动失败', r || {})
+    const restoreMsg = await restorePreviewAfterNativeRecord()
+    error.value = `开始录制失败：${r?.error || '原生录制未响应'}`
+    status.value = `${error.value}${restoreMsg}`
+    return
+  }
+  nativeRecording.value = true
+  nativeRecordAudioLabel = r.mic || mic.label || '系统默认麦克风'
+  recording.value = true
+  recordSeconds.value = 0; recordBytes.value = 0
+  recordStartedAt = Date.now()
+  if (recordTimer) clearInterval(recordTimer)
+  recordTimer = setInterval(() => { recordSeconds.value = Math.floor((Date.now() - recordStartedAt) / 1000) }, 500)
+  error.value = ''
+  status.value = `录制中（原生 MP4 ${r.width || 1920}×${r.height || 1080}）…声音来自：${nativeRecordAudioLabel}`
+  writeLog('原生录制界面开始', { camera: r.camera, mic: nativeRecordAudioLabel, width: r.width, height: r.height, file: r.file })
+}
+
+async function stopNativeRecord() {
+  if (stoppingRecord.value) return
+  stoppingRecord.value = true
+  status.value = '正在保存 MP4…'
+  try {
+    const r = await window.api.recordNativeStop()
+    const secs = Math.max(recordSeconds.value, Math.round(r?.seconds || 0))
+    lastRecordSeconds.value = secs
+    totalRecordSeconds.value += secs
+    recording.value = false; nativeRecording.value = false; recordStartedAt = 0
+    if (recordTimer) { clearInterval(recordTimer); recordTimer = null }
+    const restoreMsg = await restorePreviewAfterNativeRecord()
+    if (r?.ok) {
+      error.value = ''
+      status.value = `录制已保存为 MP4（含声音，来源：${r.mic || nativeRecordAudioLabel}），本次录制 ${formatDuration(secs)}，文件 ${formatBytes(r.bytes)}：${r.file}${restoreMsg}`
+      if (r.warning) { error.value = `警告：${r.warning}。`; status.value += ` ${error.value}` }
+    } else {
+      error.value = `保存 MP4 失败：${r?.error || '未知错误'}`
+      status.value = `${error.value}${r?.file ? ` 已录部分文件：${r.file}` : ''}${restoreMsg}`
+      writeLog('原生录制保存失败', r || {})
+    }
+  } catch (e) {
+    recording.value = false; nativeRecording.value = false
+    error.value = `保存 MP4 失败：${e?.message || e}`
+    status.value = error.value
+    await restorePreviewAfterNativeRecord()
+  } finally { stoppingRecord.value = false }
+}
+
 async function toggleRecord() {
+  if (!RECORDING_ENABLED) return // 录制已取消，入口不可达
   if (popoutActive.value && !isPopout) { forwardToPopout('record', popoutRecording.value ? '停止录制' : '开始录制'); return }
+  if (recording.value && nativeRecording.value) { stopNativeRecord(); return }
   if (recording.value) { if (recorder && recorder.state !== 'inactive') recorder.stop(); return }
   if (startingRecord.value) return
   if (!running.value || (!stream && !networkMode.value && !nativeRunning.value)) { error.value = '先点「开始预览」，再开始录制。'; status.value = error.value; return }
@@ -1206,6 +1462,8 @@ async function toggleRecord() {
   error.value = ''
   status.value = '正在打开麦克风…如出现系统弹窗，请点「允许」。'
   try {
+    // 本地摄像头/iPhone：原生 AVFoundation 硬件编码直写 MP4（MediaRecorder 真机 63 秒只剩 3 秒，不再用）
+    if (!networkMode.value && window.api?.recordNativeStart) { await startNativeRecord(); return }
     let videoStream = stream
     if (!videoStream && networkMode.value === 'video' && videoEl.value?.captureStream) videoStream = videoEl.value.captureStream()
     if (!videoStream && (networkMode.value === 'img' || nativeRunning.value)) {
@@ -1226,6 +1484,7 @@ async function toggleRecord() {
     }
     if (!videoStream || !videoStream.getVideoTracks().length) {
       if (recordDrawTimer) { clearInterval(recordDrawTimer); recordDrawTimer = null }
+            if (recordScaleTimer) { clearInterval(recordScaleTimer); recordScaleTimer = null }
       error.value = '当前画面录不了：先开始预览再录制。'; status.value = error.value; return
     }
     // 画面自带声音（网络 MP4）就用自带的；其余一律补麦克风轨，补不上明说无声音原因，绝不静默录无声
@@ -1239,6 +1498,7 @@ async function toggleRecord() {
       if (seq !== recordSeq) { // 打开麦克风途中点了停止/切来源：作废，不偷偷开始录
         mic.stream?.getTracks().forEach(t => t.stop())
         if (recordDrawTimer) { clearInterval(recordDrawTimer); recordDrawTimer = null }
+            if (recordScaleTimer) { clearInterval(recordScaleTimer); recordScaleTimer = null }
         return
       }
       if (mic.stream) {
@@ -1253,15 +1513,35 @@ async function toggleRecord() {
     // isTypeSupported 只说明「宣称支持」：Mac 上 MP4(H.264+AAC) 运行时仍可能 EncodingError，
     // 且失败后 onstop 照样触发、存出 0 秒文件。所以按候选逐个试：开录 5 秒内编码出错就
     // 丢弃这一试、自动换下一种编码继续录（麦克风流不关），绝不把失败当保存成功。
-    const mimeCandidates = (hasAudio
-      ? ['video/mp4;codecs=avc1,mp4a.40.2', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm']
-      : ['video/mp4', 'video/webm;codecs=vp9', 'video/webm']
-    ).filter(m => window.MediaRecorder?.isTypeSupported(m))
-    if (!mimeCandidates.length) mimeCandidates.push('')
+    // 真机实测（2026-12-21 20:43）：2560x1440/30 + Wireless Mic Rx 48kHz，
+    // 四种 MP4 候选各 3 秒无数据、逐个回退白白丢 12 秒；且 MP4 的 canvas 缩放定时器
+    // 在 WebM 录制期间仍在跑，叠加 2K VP9 软件编码把 CPU 顶满，50 秒只剩 3 秒时间戳。
+    // 现在只录一次：原视频轨直接降到 1920x1080/30（预览同步降，停录恢复），
+    // 无 canvas、无音频重采样，VP8 优先（比 VP9 省 CPU），停录后 ffmpeg 硬件转 MP4。
+    const mimeCandidates = (hasAudio ? ['video/webm;codecs=vp8,opus', 'video/webm;codecs=vp9,opus', 'video/webm'] : ['video/webm;codecs=vp8', 'video/webm;codecs=vp9', 'video/webm'])
+      .filter(m => window.MediaRecorder?.isTypeSupported(m))
+    const vTrack = recordStream.getVideoTracks()[0], aTrack = recordStream.getAudioTracks()[0]
+    const vSet = vTrack?.getSettings?.() || {}, aSet = aTrack?.getSettings?.() || {}
+    const srcW = vSet.width || videoEl.value?.videoWidth || 1280, srcH = vSet.height || videoEl.value?.videoHeight || 720
+    const mp4Size = recordSize(srcW, srcH)
+    let restoreVideoConstraints = null
+    if (stream && vTrack?.applyConstraints && (srcW > 1920 || srcH > 1080)) {
+      restoreVideoConstraints = { width: { ideal: srcW }, height: { ideal: srcH }, frameRate: { ideal: Math.round(vSet.frameRate || 30) } }
+      try {
+        await vTrack.applyConstraints({ width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } })
+        const now = vTrack.getSettings?.() || {}
+        writeLog('录制降载', { from: { width: srcW, height: srcH, frameRate: vSet.frameRate || 0 }, to: { width: now.width || 0, height: now.height || 0, frameRate: now.frameRate || 0 } })
+      } catch (e) { writeLog('录制降载失败', { error: e?.name || String(e?.message || e) }); restoreVideoConstraints = null }
+    }
+    writeLog('录制编码候选', { candidates: mimeCandidates, source: { width: srcW, height: srcH, frameRate: vSet.frameRate || 0 }, mp4Size, audio: { label: aTrack?.label || '', sampleRate: aSet.sampleRate || 0, channelCount: aSet.channelCount || 0 } })
+    const restoreVideo = () => {
+      if (restoreVideoConstraints && vTrack?.applyConstraints) vTrack.applyConstraints(restoreVideoConstraints).catch(e => writeLog('录制恢复分辨率失败', { error: e?.name || String(e?.message || e) }))
+      restoreVideoConstraints = null
+    }
     const mimeLabel = m => (m.includes('mp4') ? 'MP4' : m.includes('vp9') ? 'WebM(VP9)' : m.includes('vp8') ? 'WebM(VP8)' : 'WebM')
     let attemptIndex = 0
-    const startAttempt = () => {
-      try { startAttemptInner() } catch (e) {
+    const startAttempt = async () => {
+      try { await startAttemptInner() } catch (e) {
         // 构造/启动同步抛错（如宣称支持却建不出编码器）同样换下一种编码
         if (attemptIndex + 1 >= mimeCandidates.length) throw e
         const bad = mimeCandidates[attemptIndex]
@@ -1270,24 +1550,53 @@ async function toggleRecord() {
         recordStartedAt = Date.now()
         status.value = `${mimeLabel(bad)} 编码启动失败（${e?.name || e?.message || e}），已自动改用 ${mimeLabel(mimeCandidates[attemptIndex])} 继续录制${hasAudio ? `…声音来自：${audioLabel}` : '（无声音）'}`
         dbg('录制编码启动失败回退', { mime: bad, error: String(e?.name || e), next: mimeCandidates[attemptIndex] })
-        startAttempt()
+        await startAttempt()
       }
     }
-    const startAttemptInner = () => {
+    const startAttemptInner = async () => {
+      // 长录制流式落盘：先在主进程开 .part 文件，chunk 逐秒 append+fsync，
+      // 渲染进程不堆 Blob；旧主进程无此通道才退回内存 chunks（长录制必须打包新版）
+      recordStreamId = null; recordAppendQueue = Promise.resolve(); recordPendingBytes = 0; recordBytes.value = 0
+      if (window.api?.recordStreamStart) {
+        const sr = await window.api.recordStreamStart({ filename: `摄像头录制-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}`, mimeType: mimeCandidates[attemptIndex] || 'video/webm' })
+        if (!sr?.ok) throw new Error(sr?.error || '流式落盘启动失败')
+        recordStreamId = sr.id; if (sr.freeBytes) freeBytes.value = sr.freeBytes
+      }
       const mime = mimeCandidates[attemptIndex]
       const attempt = { mime, startedAt: Date.now(), failed: false, gotData: false }
       recordChunks = []
       // 给定码率，避免默认码率过高把硬件编码器顶爆（2K 画面默认码率尤其夸张）
-      const opts = { videoBitsPerSecond: 8000000, audioBitsPerSecond: 128000 }
+      const opts = { videoBitsPerSecond: 6000000, audioBitsPerSecond: 128000 }
       if (mime) opts.mimeType = mime
       recorder = new MediaRecorder(recordStream, opts)
-      recorder.ondataavailable = e => { if (e.data.size) { attempt.gotData = true; recordChunks.push(e.data) } }
+      recorder.ondataavailable = e => {
+        if (!e.data.size) return
+        attempt.gotData = true
+        if (!recordStreamId) { recordChunks.push(e.data); recordBytes.value += e.data.size; return } // 旧主进程回退
+        const blob = e.data
+        const sid = recordStreamId // 捕获会话 id：停录会把 recordStreamId 置空，队列里迟到的 chunk 不能用空 id 落盘
+        recordPendingBytes += blob.size
+        if (recordPendingBytes > 8 * 1024 * 1024 && recorder.state === 'recording') { try { recorder.pause() } catch {} } // 背压：落盘跟不上先暂停编码，不丢帧不堆内存
+        recordAppendQueue = recordAppendQueue.then(async () => {
+          const buf = await blob.arrayBuffer()
+          const r = await window.api.recordStreamAppend({ id: sid, data: new Uint8Array(buf) })
+          recordPendingBytes -= blob.size
+          if (r?.ok) {
+            recordBytes.value = r.bytes; if (r.freeBytes) freeBytes.value = r.freeBytes
+            if (r.freeBytes && r.freeBytes < 500 * 1024 * 1024 && recorder.state === 'recording') { error.value = `磁盘剩余空间不足（${formatBytes(r.freeBytes)}），已自动停止录制保住已录部分。`; status.value = error.value; recorder.stop() }
+            else if (r.freeBytes && r.freeBytes < 2 * 1024 ** 3) status.value = `录制中…磁盘剩余 ${formatBytes(r.freeBytes)}，注意空间。声音来自：${audioLabel}`
+          } else writeLog('录制流式落盘失败', { error: r?.error || '未知' })
+          if (recordPendingBytes < 2 * 1024 * 1024 && recorder.state === 'paused') { try { recorder.resume() } catch {} }
+        }).catch(err => { recordPendingBytes -= blob.size; writeLog('录制流式落盘异常', { error: String(err?.message || err) }) })
+      }
       recorder.onerror = e => {
         const name = e?.error?.name || e?.error?.message || '未知错误'
         const early = Date.now() - attempt.startedAt < 5000
-        dbg('录制编码出错', { mime: recorder.mimeType || mime, error: name, early, gotData: attempt.gotData, attempt: attemptIndex })
+        writeLog('录制编码出错', { mime: recorder.mimeType || mime, requestedMime: mime, error: name, message: e?.error?.message || '', early, gotData: attempt.gotData, attempt: attemptIndex, source: { width: srcW, height: srcH, frameRate: vSet.frameRate || 0 }, mp4Size, audio: { sampleRate: aSet.sampleRate || 0, channelCount: aSet.channelCount || 0 } })
         if (early && attemptIndex + 1 < mimeCandidates.length) {
           attempt.failed = true // 这一试的 onstop 不保存、不停麦、不计总时长
+          if (recordStreamId) { const sid = recordStreamId; recordStreamId = null; recordAppendQueue.then(() => window.api?.recordStreamAbort?.({ id: sid })).catch(() => {}) }
+          try { if (recorder.state !== 'inactive') recorder.stop() } catch {}
           attemptIndex += 1
           recordSeconds.value = 0
           recordStartedAt = Date.now() // 时长只算真正录上的那一种编码
@@ -1300,6 +1609,7 @@ async function toggleRecord() {
             recording.value = false
             stopMic()
             if (recordDrawTimer) { clearInterval(recordDrawTimer); recordDrawTimer = null }
+            if (recordScaleTimer) { clearInterval(recordScaleTimer); recordScaleTimer = null }
             if (recordTimer) { clearInterval(recordTimer); recordTimer = null }
           }
           return
@@ -1310,38 +1620,63 @@ async function toggleRecord() {
       recorder.onstop = () => {
       if (attempt.failed) return // 编码回退中：失败那一试不保存，下一种编码已在录
 
-      stopMic()
+      stopMic(); restoreVideo()
+      writeLog('录制停止', { wallSeconds: recordStartedAt ? Math.round((Date.now() - recordStartedAt) / 1000) : 0, chunks: recordChunks.length, bytes: recordBytes.value || recordChunks.reduce((n, c) => n + c.size, 0), mime: recorder.mimeType || mime })
       if (recordStartedAt) recordSeconds.value = Math.max(recordSeconds.value, Math.floor((Date.now() - recordStartedAt) / 1000))
       recordStartedAt = 0
       lastRecordSeconds.value = recordSeconds.value
       totalRecordSeconds.value += recordSeconds.value
       recording.value = false
       if (recordDrawTimer) { clearInterval(recordDrawTimer); recordDrawTimer = null }
+            if (recordScaleTimer) { clearInterval(recordScaleTimer); recordScaleTimer = null }
       if (recordTimer) { clearInterval(recordTimer); recordTimer = null }
       const type = recorder.mimeType || 'video/webm'
       const ext = type.includes('mp4') ? 'mp4' : 'webm'
+      const doneText = (label, file) => cameraSessionActive
+        ? `录制已保存为 ${label}${hasAudio ? `（含声音，来源：${audioLabel}）` : '（无声音）'}，本次录制 ${formatDuration(lastRecordSeconds.value)}，打开相机已计时 ${formatDuration(cameraElapsed())}。${file ? `文件：${file}` : ''}`
+        : `录制已保存为 ${label}${hasAudio ? `（含声音，来源：${audioLabel}）` : '（无声音）'}。已停止预览。打开相机 ${formatDuration(cameraSeconds.value)}，录制共 ${formatDuration(totalRecordSeconds.value)}。${file ? `文件：${file}` : ''}`
+      const doneTextStream = r => doneText(r.converted ? 'MP4（自动转码）' : 'MP4', r.file)
+      if (recordStreamId) {
+        // 流式：等最后一批 chunk 落盘，主进程关文件+转 MP4，只交付 MP4
+        const sid = recordStreamId; recordStreamId = null
+        status.value = '正在自动转码为 MP4…'
+        recordAppendQueue.then(() => window.api.recordStreamFinish({ id: sid })).then(r => {
+          if (r?.ok) { error.value = ''; status.value = doneTextStream(r) }
+          else { error.value = r?.error || '保存 MP4 失败'; status.value = `${error.value}${r?.file ? ` 文件：${r.file}` : ''}`; writeLog('录制保存MP4失败', r || {}) }
+          refreshRecoverList()
+        }).catch(e => { error.value = `保存 MP4 失败：${e?.message || e}；已录部分在恢复清单里可恢复。`; status.value = error.value; writeLog('录制保存MP4异常', { error: String(e?.message || e) }); refreshRecoverList() })
+        return
+      }
       const blob = new Blob(recordChunks, { type })
       recordChunks = []
       if (!blob.size) { status.value = `录制没有数据，未保存。本次录制 ${formatDuration(lastRecordSeconds.value)}。`; return }
-      const a = document.createElement('a')
-      a.href = URL.createObjectURL(blob)
-      a.download = `摄像头录制-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.${ext}`
-      a.click()
-      setTimeout(() => URL.revokeObjectURL(a.href), 10000)
-      status.value = cameraSessionActive
-        ? `录制已保存为 ${ext.toUpperCase()}${hasAudio ? '（含声音）' : '（无声音）'}，本次录制 ${formatDuration(lastRecordSeconds.value)}，打开相机已计时 ${formatDuration(cameraElapsed())}。`
-        : `录制已保存为 ${ext.toUpperCase()}${hasAudio ? '（含声音）' : '（无声音）'}。已停止预览。打开相机 ${formatDuration(cameraSeconds.value)}，录制共 ${formatDuration(totalRecordSeconds.value)}。`
+      const filename = `摄像头录制-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.${ext}`
+      if (window.api?.saveRecordingMp4) {
+        status.value = ext === 'mp4' ? '正在保存 MP4…' : '正在自动转码为 MP4…'
+        blob.arrayBuffer().then(buf => window.api.saveRecordingMp4({ data: new Uint8Array(buf), filename, mimeType: type })).then(r => {
+          if (r?.ok) { error.value = ''; status.value = doneText(r.converted ? 'MP4（自动转码）' : 'MP4', r.file) }
+          else { error.value = r?.error || '保存 MP4 失败'; status.value = `${error.value}${r?.file ? ` 文件：${r.file}` : ''}`; writeLog('录制保存MP4失败', r || {}) }
+        }).catch(e => { error.value = `保存 MP4 失败：${e?.message || e}`; status.value = error.value; writeLog('录制保存MP4异常', { error: String(e?.message || e) }) })
+      } else {
+        // 旧主进程还没打包转码通道：只能浏览器下载，并明说需打包一次才自动转 MP4
+        const a = document.createElement('a')
+        a.href = URL.createObjectURL(blob); a.download = filename; a.click()
+        setTimeout(() => URL.revokeObjectURL(a.href), 10000)
+        status.value = ext === 'mp4' ? doneText('MP4', '') : `${doneText('WEBM', '')} 自动转 MP4 需打包一次新版后生效。`
       }
-      recorder.start(500)
+      }
+      recorder.start(1000)
+      setTimeout(() => { if (!attempt.gotData && !attempt.failed && recorder.state === 'recording' && attemptIndex + 1 < mimeCandidates.length) { try { recorder.dispatchEvent(new Event('error')) } catch {} } }, 3000)
     }
-    startAttempt()
+    await startAttempt() // 必须等流式会话+MediaRecorder 真正启动完再读 recorder，否则 recorder 还是 null 抛 TypeError 且误停麦克风
+    error.value = ''
     recording.value = true
     recordSeconds.value = 0
     recordStartedAt = Date.now()
     if (recordTimer) clearInterval(recordTimer)
     recordTimer = setInterval(() => { recordSeconds.value = Math.floor((Date.now() - recordStartedAt) / 1000) }, 500)
     if (hasAudio) {
-      if (!attemptIndex) status.value = `录制中…声音来自：${audioLabel}` // 已回退时保留回退提示
+      if (!attemptIndex) status.value = `录制中（停止后自动转 MP4）…声音来自：${audioLabel}` // 已回退时保留回退提示
       dbg('录制开始', { audio: audioLabel, mime: recorder.mimeType || mimeCandidates[attemptIndex], videoTracks: recordStream.getVideoTracks().length, audioTracks: recordStream.getAudioTracks().length })
     } else {
       error.value = `本次录制没有声音：${audioError}`
@@ -1351,6 +1686,8 @@ async function toggleRecord() {
   } catch (e) {
     stopMic()
     if (recordDrawTimer) { clearInterval(recordDrawTimer); recordDrawTimer = null }
+            if (recordScaleTimer) { clearInterval(recordScaleTimer); recordScaleTimer = null }
+    writeLog('开始录制失败', { error: e?.name || '', message: e?.message || String(e), stack: String(e?.stack || '').slice(0, 800) })
     error.value = `开始录制失败：${e?.name || e?.message || e}`
     status.value = error.value
   } finally {
@@ -1419,10 +1756,9 @@ watch(mode, async () => {
 function onDeviceChange() { if (category.value === 'apple') pollApple(); else refreshDevices({ auto: true }) }
 onMounted(async () => {
   dbg('api接口', { hasApi: !!window.api, apiVersion: window.api?.apiVersion || 0, keys: window.api ? Object.keys(window.api) : [] })
-  window.addEventListener('error', e => writeLog('未捕获错误', { message: e.message || '', source: e.filename || '', line: e.lineno || 0 }))
-  window.addEventListener('unhandledrejection', e => writeLog('未处理Promise拒绝', { error: String(e.reason?.message || e.reason || '') }))
+  // 未捕获错误/未处理 Promise 拒绝由入口 src/main.js 全局兜底（弹框 + 写 debug.log），这里不再重复监听，避免同错记两遍
   window.api?.onNativeLog?.(t => { if (t) writeLog('原生helper', String(t)) })
-  if (!isPopout) loadKnownFromFile() // 已连设备从主进程文件恢复，不靠 localStorage 来源
+  if (!isPopout) { loadKnownFromFile(); if (RECORDING_ENABLED) refreshRecoverList() } // 已连设备从主进程文件恢复，不靠 localStorage 来源
   window.api?.onPopoutClosed?.(() => {
     const wasRunning = popoutRunning.value || popoutWasRunning
     const wasRecording = popoutRecording.value
@@ -1443,7 +1779,7 @@ onMounted(async () => {
       lastRecordSeconds.value = popoutRecordSeconds.value
       totalRecordSeconds.value += popoutRecordSeconds.value
       if (!cameraSessionActive && cameraSeconds.value > 0) {
-        status.value = `已停止预览。打开相机 ${formatDuration(cameraSeconds.value)}，录制共 ${formatDuration(totalRecordSeconds.value)}。`
+        status.value = RECORDING_ENABLED ? `已停止预览。打开相机 ${formatDuration(cameraSeconds.value)}，录制共 ${formatDuration(totalRecordSeconds.value)}。` : `已停止预览。打开相机 ${formatDuration(cameraSeconds.value)}。`
       }
     }
   })
@@ -1454,8 +1790,10 @@ onMounted(async () => {
     else if (cmd==='snapshot') snapshot()
     else if (cmd==='display' && payload) { mode.value = payload.mode === 'circle' ? 'circle' : 'normal'; mirror.value = !!payload.mirror; if (payload.circleSize) circleSize.value = payload.circleSize }
   })
+  window.api?.onNativeRecordProgress?.(t => { if (nativeRecording.value) { recordBytes.value = t.bytes || 0; if (t.freeBytes) freeBytes.value = t.freeBytes; if (t.freeBytes && t.freeBytes < 500 * 1024 * 1024) { error.value = `磁盘剩余空间不足（${formatBytes(t.freeBytes)}），已自动停止录制保住已录部分。`; status.value = error.value; stopNativeRecord() } else if (t.freeBytes && t.freeBytes < 2 * 1024 ** 3) status.value = `录制中…磁盘剩余 ${formatBytes(t.freeBytes)}，注意空间。声音来自：${nativeRecordAudioLabel}` } })
+  window.api?.onNativeRecordError?.(t => { if (nativeRecording.value) { error.value = `录制出错：${t?.error || '原生录制中断'}${t?.file ? ` 已录部分：${t.file}` : ''}`; status.value = error.value; recording.value = false; nativeRecording.value = false; recordStartedAt = 0; if (recordTimer) { clearInterval(recordTimer); recordTimer = null } restorePreviewAfterNativeRecord() } })
   window.api?.onNativeFrame?.(f => { nativeFrame.value = f.data; nativeFrameCount++; if (actual.value && f.w) { actual.value.width = f.w; actual.value.height = f.h } })
-  window.api?.onNativeExit?.(t => { if (t?.error) writeLog('原生helper退出', { code: t.code, error: t.error }); if (nativeRunning.value) { const stats = endCameraSession(); nativeRunning.value=false; running.value=false; nativeConnected.value = null; status.value = `iPhone 互联摄像头已断开${t?.error ? '：'+t.error : ''}。${statsText(stats)}`; startAppleWatch() } })
+  window.api?.onNativeExit?.(t => { if (t?.error) writeLog('原生helper退出', { code: t.code, error: t.error }); if (nativeRunning.value && !nativeRecording.value && !nativeRecordStarting) { const stats = endCameraSession(); nativeRunning.value=false; running.value=false; nativeConnected.value = null; status.value = `iPhone 互联摄像头已断开${t?.error ? '：'+t.error : ''}。${statsText(stats)}`; startAppleWatch() } })
   document.addEventListener('fullscreenchange', onFullscreenChange)
   window.api?.onFullscreenChange?.(on => { isFullscreen.value = !!on })
   navigator.mediaDevices?.addEventListener?.('devicechange', onDeviceChange)
@@ -1557,7 +1895,7 @@ onBeforeUnmount(() => {
       <button class="btn primary" :disabled="requesting" @click="requestPermission">{{ requesting ? '请求中…' : '获取权限' }}</button>
       <button class="btn" :disabled="starting || requesting" @click="start">{{ starting ? '打开中…' : '开始预览' }}</button>
       <button class="btn" :disabled="!running && !popoutRunning && !appleWatching" @click="stopPreview">停止</button>
-      <button class="btn" :class="{ primary: recording || popoutRecording }" :disabled="startingRecord || (!running && !recording && !popoutRunning && !popoutRecording)" @click="toggleRecord">{{ startingRecord ? '打开麦克风…' : (recording ? `停止录制 ${formatDuration(recordSeconds)}` : (popoutRecording ? `停止录制 ${formatDuration(popoutRecordSeconds)}` : '开始录制视频')) }}</button>
+      <button v-if="RECORDING_ENABLED" class="btn" :class="{ primary: recording || popoutRecording }" :disabled="startingRecord || stoppingRecord || (!running && !recording && !popoutRunning && !popoutRecording)" @click="toggleRecord">{{ stoppingRecord ? '保存 MP4…' : startingRecord ? '打开麦克风…' : (recording ? `停止录制 ${formatDuration(recordSeconds)}` : (popoutRecording ? `停止录制 ${formatDuration(popoutRecordSeconds)}` : '开始录制视频')) }}</button>
       <button class="btn" :disabled="!running && !popoutRunning" @click="snapshot">截图保存 PNG</button>
     </div>
 
@@ -1573,6 +1911,13 @@ onBeforeUnmount(() => {
 
 
     <p class="status-line">{{ status }}</p>
+    <div v-if="RECORDING_ENABLED && recoverOrphans.length && !isPopout" class="bar" style="margin-bottom:10px">
+      <span class="hint">有 {{ recoverOrphans.length }} 段未完成录制（断电/崩溃留下）：</span>
+      <template v-for="o in recoverOrphans" :key="o.id">
+        <button type="button" class="btn small primary" :disabled="!!recoveringId" @click="recoverRecording(o)">{{ recoveringId === o.id ? '恢复中…' : `恢复转 MP4（${formatBytes(o.bytes)}）` }}</button>
+        <button type="button" class="btn small" :disabled="!!recoveringId" @click="discardRecording(o)">丢弃</button>
+      </template>
+    </div>
 
     <div class="stage" ref="stageEl" :class="{ 'window-mode': windowMode, 'is-fullscreen': isFullscreen }">
       <div v-if="!isFullscreen" class="preview-bar">
@@ -1582,15 +1927,16 @@ onBeforeUnmount(() => {
           <button type="button" class="btn small" :class="{ primary: windowMode }" @click="toggleWindowMode">窗口模式</button>
         </span>
       </div>
-      <div v-if="mode === 'normal'" class="frame">
+      <div v-if="mode === 'normal'" class="frame" @click="onFrameClick">
         <img v-if="nativeRunning && nativeFrame" class="lan-img" :src="nativeFrame" :style="{ transform: mirror ? 'scaleX(-1)' : 'none' }" />
         <img v-else-if="networkMode === 'img'" ref="lanImgEl" class="lan-img" :src="networkUrl" :style="{ transform: mirror ? 'scaleX(-1)' : 'none' }" @load="onLanImgLoad" @error="onLanImgError" />
         <video v-else ref="videoEl" autoplay playsinline muted
           :style="{ transform: mirror ? 'scaleX(-1)' : 'none' }" @loadedmetadata="onLanVideoMeta"></video>
         <p v-if="!running" class="placeholder">未预览</p>
+        <span v-if="focusPoint" class="focus-marker" :style="{ left: focusPoint.x + '%', top: focusPoint.y + '%' }"></span>
         <button type="button" class="fs-btn" :title="isFullscreen ? '退出全屏' : '全屏预览'" :aria-label="isFullscreen ? '退出全屏' : '全屏预览'" @click.stop="toggleFullscreen"><svg v-if="!isFullscreen" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H3v5M16 3h5v5M8 21H3v-5M16 21h5v-5"/></svg><svg v-if="isFullscreen" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v5H3M16 3v5h5M8 21v-5H3M16 21v-5h5"/></svg></button>
       </div>
-      <div v-else class="circle-wrap">
+      <div v-else class="circle-wrap" @click="onFrameClick">
         <div class="circle" :style="{ width: circleSize + 'px', height: circleSize + 'px' }">
           <img v-if="nativeRunning && nativeFrame" class="lan-img" :src="nativeFrame" :style="{ transform: mirror ? 'scaleX(-1)' : 'none' }" />
           <img v-else-if="networkMode === 'img'" ref="lanImgEl" class="lan-img" :src="networkUrl" :style="{ transform: mirror ? 'scaleX(-1)' : 'none' }" @load="onLanImgLoad" @error="onLanImgError" />
@@ -1605,13 +1951,20 @@ onBeforeUnmount(() => {
         <label>实际分辨率 <input readonly :value="actual ? `${actual.width} × ${actual.height}` : ''" /></label>
         <label>实际帧率 <input readonly :value="running && networkMode !== 'img' ? `${measuredFps} fps` : ''" /></label>
         <label>打开相机时长 <input readonly :value="cameraSeconds || running || popoutRunning ? formatDuration(cameraSeconds) : ''" /></label>
-        <label>录制时长 <input readonly :value="displayRecordSeconds() || recording || popoutRecording ? formatDuration(displayRecordSeconds()) : ''" /></label>
+        <label v-if="RECORDING_ENABLED">录制时长 <input readonly :value="displayRecordSeconds() || recording || popoutRecording ? formatDuration(displayRecordSeconds()) : ''" /></label>
+        <label v-if="RECORDING_ENABLED">录制文件 <input readonly :value="recordBytes ? formatBytes(recordBytes) : '0KB'" /></label>
+        <label v-if="RECORDING_ENABLED">磁盘剩余 <input readonly :value="freeBytes ? formatBytes(freeBytes) : ''" /></label>
       </div>
 
       <div v-if="!isFullscreen" class="bar mode-bar">
         <button type="button" class="btn" :class="{ primary: mode === 'normal' }" @click="mode = 'normal'">普通画面</button>
         <button type="button" class="btn" :class="{ primary: mode === 'circle' }" @click="mode = 'circle'">圆形头像</button>
         <button type="button" class="btn" :class="{ primary: mirror }" @click="mirror = !mirror">镜像{{ mirror ? '开' : '关' }}</button>
+        <button v-if="running && focusModes.includes('continuous')" type="button" class="btn" :class="{ primary: focusMode === 'continuous' }" @click="setAutoFocus">自动对焦</button>
+        <label v-if="running && focusRange && focusModes.includes('manual')" class="lbl inline">手动对焦
+          <input type="range" :min="focusRange.min" :max="focusRange.max" :step="focusRange.step" v-model.number="focusDistance" @input="setManualFocus" />
+        </label>
+        <span v-if="running && !nativeRunning && !networkMode && focusModes.length === 0" class="hint">定焦（设备不支持对焦）</span>
         <label v-if="mode === 'circle'" class="lbl inline">头像大小 {{ circleSize }}px
           <input type="range" min="160" max="480" step="10" v-model.number="circleSize" />
         </label>
@@ -1652,14 +2005,15 @@ h1{font-size:20px;margin:0 0 12px} h2{font-size:15px;margin:0}
 .lbl.inline{display:flex;align-items:center;gap:8px}
 .request-log{display:block;width:100%;margin:10px 0;padding:10px 14px;background:#fff;border:1px solid #e2e8f0;border-radius:12px;font-size:14px;color:#111}
 .err{color:#b91c1c;margin:0 0 10px;font-size:14px;line-height:1.6}
-.frame{position:relative;background:#111;color:#fff;height:340px;border-radius:16px;overflow:hidden;display:flex;align-items:center;justify-content:center}
-.frame video{width:100%;height:100%;object-fit:cover;pointer-events:none}
+.frame{position:relative;background:#111;color:#fff;width:100%;aspect-ratio:16/9;border-radius:16px;overflow:hidden;display:flex;align-items:center;justify-content:center}
+.frame video,.frame .lan-img{width:100%;height:100%;object-fit:contain;pointer-events:none}
 .popout{padding:12px;background:#f8fafc;min-height:100vh}.pop-frame{height:calc(100vh - 24px);min-height:240px}
 .popout.is-fullscreen{padding:0}.popout.is-fullscreen .pop-frame{height:100vh;border-radius:0}
 .circle-wrap{position:relative;min-height:340px;justify-content:center;display:flex;flex-direction:column;align-items:center;background:#111;border-radius:16px;padding:18px}
 .circle{border-radius:50%;overflow:hidden;background:#000}
-.circle video{width:100%;height:100%;object-fit:cover;pointer-events:none}
+.circle video,.circle .lan-img{width:100%;height:100%;object-fit:cover;pointer-events:none}
 .placeholder{position:absolute;color:#fff;pointer-events:none}
+.focus-marker{position:absolute;width:54px;height:54px;margin:-27px 0 0 -27px;border:2px solid #facc15;border-radius:6px;pointer-events:none;z-index:20}
 .stats{display:flex;gap:12px;flex-wrap:wrap;margin-top:12px;font-size:14px}.stats label{display:flex;align-items:center;gap:6px}.stats input{width:150px;padding:7px 10px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;font-size:14px;color:#111}
 .mode-bar{margin-top:12px}
 .stage{position:relative}
@@ -1678,18 +2032,18 @@ h1{font-size:20px;margin:0 0 12px} h2{font-size:15px;margin:0}
 .stage.is-fullscreen{position:fixed;inset:0;z-index:50;width:100vw!important;height:100dvh!important;transform:none!important;background:#000;padding:0;margin:0;overflow:hidden}
 .stage.is-fullscreen .preview-bar,.stage.is-fullscreen .stats,.stage.is-fullscreen .mode-bar{display:none!important}
 .stage.is-fullscreen .frame{width:100vw!important;height:100dvh!important;min-height:100dvh!important;border-radius:0}
-.stage.is-fullscreen .frame video{width:100%;height:100%;object-fit:cover}
+.stage.is-fullscreen .frame video,.stage.is-fullscreen .frame .lan-img{width:100%;height:100%;object-fit:contain}
 .stage.is-fullscreen .circle-wrap{width:100vw!important;height:100dvh!important;min-height:100dvh!important;padding:0;justify-content:center;border-radius:0}
 .stage.is-fullscreen .circle{width:min(100dvh,100vw)!important;height:min(100dvh,100vw)!important}
 .stage:fullscreen{width:100vw!important;height:100dvh!important;background:#000;padding:0;margin:0;overflow:hidden}
 .stage:fullscreen .preview-bar,.stage:fullscreen .stats,.stage:fullscreen .mode-bar{display:none!important}
 .stage:fullscreen .frame{width:100vw!important;height:100dvh!important;min-height:100dvh!important;border-radius:0}
-.stage:fullscreen .frame video{width:100%;height:100%;object-fit:cover}
+.stage:fullscreen .frame video,.stage:fullscreen .frame .lan-img{width:100%;height:100%;object-fit:contain}
 .stage:fullscreen .circle-wrap{width:100vw!important;height:100dvh!important;min-height:100dvh!important;padding:0;justify-content:center;border-radius:0}
 .stage:fullscreen .circle{width:min(100dvh,100vw)!important;height:min(100dvh,100vw)!important}
 .popout.is-fullscreen{height:100dvh;padding:0;background:#000;overflow:hidden}
 .popout.is-fullscreen .pop-frame{width:100vw!important;height:100dvh!important;min-height:100dvh!important;border-radius:0}
-.popout.is-fullscreen .frame video,.popout.is-fullscreen .circle video{width:100%;height:100%;object-fit:cover}
+.popout.is-fullscreen .frame video,.popout.is-fullscreen .frame .lan-img{width:100%;height:100%;object-fit:contain}.popout.is-fullscreen .circle video,.popout.is-fullscreen .circle .lan-img{width:100%;height:100%;object-fit:cover}
 .popout.is-fullscreen .circle-wrap{height:100dvh!important;border-radius:0;padding:0;justify-content:center}
 .popout.is-fullscreen .circle{width:min(100dvh,100vw)!important;height:min(100dvh,100vw)!important}
 .hint{color:#64748b;font-size:13px;line-height:1.6}

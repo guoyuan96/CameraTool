@@ -5,6 +5,8 @@
     "files": [
       "main.js",
       "preload.js",
+      "recording-save.cjs",
+      "recording-stream.cjs",
       "renderer-dist/**",
       "package.json",
       "!dist/**",
@@ -37,6 +39,14 @@
       {
         "from": "native/continuity-helper",
         "to": "native/continuity-helper"
+      },
+      {
+        "from": "node_modules/@ffmpeg-installer",
+        "to": "ffmpeg-bin",
+        "filter": [
+          "**/ffmpeg",
+          "**/ffmpeg.exe"
+        ]
       }
     ],
     "directories": {
@@ -55,6 +65,7 @@
     }
   },
   "dependencies": {
+    "@ffmpeg-installer/ffmpeg": "^1.1.0",
     "vue": "^3.5.13"
   },
   "description": "摄像头检测（iPhone连续互通/Action/Pocket/USB）",
@@ -73,7 +84,8 @@
     "pack": "vite build && bash scripts/build-native.sh && electron-builder",
     "start": "vite build && electron .",
     "test": "node --test tests/*.test.mjs",
-    "dist": "vite build && bash scripts/build-native.sh && electron-builder --publish always"
+    "dist": "vite build && bash scripts/build-native.sh && electron-builder --publish always",
+    "test:render": "npm run build && node scripts/render-check.cjs"
   },
   "version": "1.0.0"
 }

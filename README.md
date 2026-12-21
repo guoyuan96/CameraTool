@@ -121,3 +121,82 @@ npm run pack     # electron-builder 打包（Mac dmg / Windows nsis，未签名�
 - 发版流程：改代码 → `npm test` 全过 → 升版本号 → 打包真机验证 → 推 GitHub → 打 tag 发 Release 并上传 DMG。
 
 - 2026-12-21 改名：桌面源码文件夹 `camera-check` → `CameraTool`，GitHub 仓库 `CameraCheck` → `CameraTool`；热更新/原生 helper 路径、检查更新仓库名、package name 同步。appId 与数据目录不变（保权限与已连设备记录）。打包：`cd ~/Desktop/CameraTool && npm install && npm run pack && cp -R release/mac*/*.app ~/Desktop/ && open ~/Desktop/摄像头检测.app`（先 Cmd+Q）。
+
+## 启动自检 / 渲染测试 / 全局错误弹框（2026-12-21）
+- `npm run test:render`：先 build，再用 Electron 无头加载 `renderer-dist/index.html` 检查界面真渲染（DOM 含「摄像头检测/摄像头来源/已连过的设备/检查更新」、非空白、无 console error、无错误弹框），失败 exit 非 0。Linux 无显示器自动套 xvfb-run，Mac 直接跑；electron 二进制可用环境变量 `ELECTRON_BIN` 指定。改完界面跑一遍 `npm test && npm run test:render` 再同步/打包。
+- 全局错误弹框：启动挂载失败、未捕获异常、未处理 Promise 拒绝、Vue 界面错误会弹框显示错误信息（点「知道了」关闭），并追加写入 debug.log；没设备/权限被拒绝/断开等业务错误不弹框，只写 debug.log，状态行照常提示。
+- 界面改动，热更新生效，不用打包。
+
+## 2026-12-21 修复
+- native helper 删除 macOS 不可用 AVCaptureSessionInterruptionReasonKey，中断只记 INTERRUPTED。
+
+## 2026-12-21 预览完整显示不裁切
+- 普通/独立窗/全屏预览改为完整显示：预览框 16:9，video 与原生/LAN 图片 `object-fit:contain`，脸和画面边缘不再被裁掉；比例不一致时留黑边。圆形头像仍 `cover` 裁成圆。
+- 界面改动，热更新生效，不用打包。
+
+## 2026-12-21 对焦 + iPhone 镜头信息
+- 打开摄像头后把 `getCapabilities()` 全量（focusMode/focusDistance/zoom/分辨率等）+ `getSettings()` 写 `debug.log`（[摄像头能力]），海康 USB 摄像头支不支持对焦、实际分辨率档位可查。
+- 支持 `continuous` 默认连续自动对焦（界面有「自动对焦」按钮）；支持 `manual` 显示手动对焦滑杆；支持 `pointsOfInterest` 可点画面对焦（黄色标记）。都不支持显示「定焦（设备不支持对焦）」，日志记原因，不假装能对焦。
+- 实际分辨率在预览下方实时显示（track.getSettings，native 帧更新）。
+- iPhone helper 输出 position/deviceType/isVirtualDevice/constituentDevices/activeFormat（宽高/帧率，videoFieldOfView macOS不可用已删），界面写 [iPhone镜头信息] 到 debug.log，stream 模式 stderr DEVICE_INFO 也落盘。constituentDevices 为空 = 系统只给合成摄像头、不给具体镜头名。
+- 界面改动热更新；native helper + main.js 改动需打包一次。
+
+- 2026-12-21 修复：continuity-helper 删除 macOS 不可用的 videoFieldOfView/maxFov，真机 swiftc 报错消除，需重新打包。
+
+- 2026-12-21 修复：continuity-helper 删除 macOS 不可用的 constituentDevices/isVirtualDevice（与 videoFieldOfView 同类），全文件审计其余 API 均为 macOS 可用，需重新打包。
+
+## 2026-12-21 MP4 录制优先修复
+- MP4 依次试 avc1.640028+mp4a.40.2、avc1.42E01E+mp4a.40.2、avc1+mp4a.40.2、h264+aac、video/mp4，全部失败才 WebM。
+- 2K/奇数尺寸录 MP4 时经 canvas 缩到偶数且不超 1920x1080（预览不变），音频优先 48kHz；3 秒无数据自动换下一种。debug.log 记候选 mime、源分辨率/帧率、MP4 尺寸、音频采样率/声道和每次失败原因。界面热更新，不用打包。
+
+## 2026-12-21 预览成功清旧错误
+- 已连设备连接成功有画面却残留“打开摄像头失败”：adoptStream 只设预览中状态未清 error。新增 markPreviewSuccess 统一清旧错误；已有画面时迟到打开/枚举/原生失败只记日志不覆盖成功状态。单测13/13。
+
+## 2026-12-21 MP4 可靠交付 + DJI 麦优先
+- 真机日志确认：2K 摄像头麦 16000Hz 单声道，MP4 五种 mime 仍 Encoder initialization failed。MP4 尝试现把音频重采样到 48000Hz 再录。
+- 若仍回退 WebM，停止后主进程用打包内 ffmpeg（@ffmpeg-installer，extraResources ffmpeg-bin）自动转 H.264+AAC MP4 到下载目录，成功删除临时 WebM，只交付 MP4；转码失败才保留 WebM 并明说。需打包一次（main/preload/package/recording-save.cjs）。
+- 录制麦克风：先枚举，DJI/大疆/Wireless Mic Rx 接收器第一，摄像头/iPhone 同组麦只兜底，系统默认最后。候选、选择原因、实际来源、优先设备打开失败全写 debug.log；保存状态显示实际声音来源。
+
+## 2026-12-21 录制低延迟修复
+- 真机日志：2560×1440/30、Wireless Mic Rx 48kHz/2ch；四种 MP4 候选各 3 秒无数据逐个回退（丢 12 秒），canvas 缩放定时器在 WebM 录制期仍跑，叠加 2K VP9 软件编码，50 秒录制只剩 3 秒（75 帧）。
+- 改为只录一次：原视频轨降到 1920×1080/30（停录恢复 2K），无 canvas、无音频重采样，VP8 优先、6Mbps，停录后 ffmpeg 用 h264_videotoolbox 硬件转 MP4（失败自动 libx264），只交付 MP4。日志新增「录制降载」「录制停止」（墙钟秒数/chunk/字节）。
+
+## 2026-12-21 长录制生产力改造（50 分钟/1 小时）
+- 旧实现 chunk 全堆渲染进程内存、停录整包 IPC 传主进程：6Mbps 一小时约 2.7GB，必爆内存/卡死，只适合 demo。
+- 改流式落盘（recording-stream.cjs）：MediaRecorder 每 1 秒 chunk 经 IPC append+fsync 到 userData/recordings-recovery/*.part.webm，渲染进程只留队列；落盘跟不上（待写>8MB）自动 pause 编码、追上 resume，背压不丢帧。
+- 断电/崩溃恢复：sidecar .json 记会话状态，每 chunk 已 fsync 最多丢最后 1 秒；下次启动扫描未完成录制，界面显示「恢复转 MP4（大小）/丢弃」。
+- 界面新增录制文件大小、磁盘剩余（主进程 statfs 逐 chunk 回报）；剩余<2GB 提醒，<500MB 自动停止保住已录部分。停录后 ffmpeg 硬件转 MP4 只交付 MP4。
+- 单测 18/18（3600 chunk 模拟 1 小时落盘、孤儿恢复/丢弃）。需打包一次（main/preload/recording-stream.cjs/package files），不打 DMG。真机 50 分钟实录未验证。
+
+- 2026-12-21：修复开始录制 TypeError 误报（异步启动未等待）；录制状态在流式会话与编码器真正启动后才显示，落盘 chunk 捕获会话 id 防停录竞态。
+
+## 2026-12-21 取消录制，只保留预览/直播检测
+- 用户决定：摄像头只用于微信视频/视频会议等直播预览检测，不再录制视频。
+- 界面删「开始录制视频/停止录制」按钮、未完成录制恢复条、录制时长/录制文件/磁盘剩余统计；停止预览状态不再报录制总时长。
+- 录制代码保留（`RECORDING_ENABLED = false` 开关，改 true 可恢复入口），不删 recording-save.cjs/recording-stream.cjs。界面改动，热更新生效，不用打包。
+
+## 2026-12-21 原生 AVFoundation 录制（不取消录制）
+- 用户澄清：不是不想录，是录制做不好。录制入口恢复（RECORDING_ENABLED=true）。
+- 真机证据：2026-12-21 20:43:41–20:44:44 墙钟 63 秒，MP4 四种 mime 各 3 秒无数据，VP9 软件编码 2K 画面，70,800,496 字节 WebM 转出 MP4 只有 2.998 秒/75 帧，画面卡住、无声、模糊。根因是 Chromium MediaRecorder 软件编码，不是摄像头不支持录制。
+- 本地摄像头/iPhone 改原生录制：continuity-helper 新增 record 模式，AVFoundation 采集 + AVAssetWriter 硬件 H.264（VideoToolbox，1920×1080/30、12Mbps、关键帧 30）+ AAC 48kHz/160kbps 直接写 MP4 到下载目录，10 秒一个 fragment 边录边落盘，长录制不堆内存、崩溃最多丢最后一片，不再转码。
+- 声音：界面按 DJI 接收器优先选麦标签，helper 按名字匹配 AVFoundation 音频设备；指定麦找不到直接报错并列出可用麦，绝不静默换摄像头麦。停录回报 frames/audioBuffers，音频缓冲为 0 界面明说警告。
+- 录制期间 helper 回送 15fps JPEG 预览帧，界面画面不停；停录自动恢复原预览（USB 重新打开、iPhone 恢复原生预览）。磁盘剩余逐秒回报，<500MB 自动停录保已录部分。
+- 网络监控画面仍走 MediaRecorder 回退。需打包一次（main/preload/helper/Info.plist 麦克风说明），只打 .app 不打 DMG。单测 20/20、vite build 过；VM 无 Electron 二进制渲染检查未跑，Swift 需真机 swiftc 编译验证。
+
+- 2026-12-21 打包失败修复：原生录制 helper 用了 iOS 专属 `.inputPriority` 预设，macOS swiftc 直接 error（其余 deprecated 只是警告）。改 macOS 可用预设：1920×1080 用 `.hd1920x1080`，否则 `.high`/`.medium`；回退格式上限同步降到 1920×1080 与 writer 尺寸对齐。单测回归禁止 `.inputPriority`/`.builtInMicrophone` 再出现。
+- 2026-12-21 修复录制 helper 退出 code=null：真机 debug.log 显示 NSInvalidArgumentException，2K USB 摄像头帧率范围是精确 1000000/30000030，硬设 activeVideoMin/MaxFrameDuration=1/30 不在范围内崩溃（SIGABRT，所以 code=null）。改用设备 videoSupportedFrameRateRanges 端点钳制目标时长；主进程退出日志/提示带 signal 和最后几行 helper 输出，不再只报 code=null。需重新打包。
+- 2026-12-21 原生录制再审计：预览 JPEG 编码移出录制队列（独立队列+忙丢预览+缩960宽），不再堵 writer append 造成背压丢帧；RECORDING 改首帧真写入后才报（此前无帧也报录制中是假成功），带实际帧尺寸；录制中摄像头/麦克风断开、会话中断/运行时错误自动收尾 finishWriting 保已录部分并明说原因；早于会话起点的音频丢弃防音画错位，DONE 带 audioStartOffsetMs/丢帧数对账；1080p 格式优先非 MJPEG（少 CPU 解码）、尺寸强制偶数、session commit 后再钉一次 activeFormat；主进程对账 frames<秒数×15 或无音频或丢帧>10% 时界面警告。单测 23/23、vite build 过；Swift 真机编译/实录未验证，需打包一次（只 .app）。
+
+## 苹果 API 官方引用（2026-12-21）
+- 原生 helper 用的每个 AVFoundation API、官方文档链接、macOS 可用性、代码行号、踩过的不可用 API（inputPriority/constituentDevices/videoFieldOfView/isVirtualDevice/帧率硬设）官方依据，见 `~/workspace/your_files/CameraTool苹果API引用.md`。
+- 规矩：写苹果原生 API 前先查 developer.apple.com 可用性并附引用；iOS 示例不直接搬 macOS；帧率/格式先读设备报告再设。
+- 2026-12-21 数据目录统一：`~/Library/Application Support/CameraTool/`，日志 `logs/debug.log`，known-devices 在根目录。旧 `camera-check-v2`（界面写死）/`camera-tool`（Electron默认）一次性迁移合并，旧目录保留备份，marker 防重复。appId 不改保权限。主进程改动需打包一次。
+- 2026-12-21 原生录制时间轴修复：USB 摄像头首帧 pts 与后续帧/音频不在同一时钟（真机跳 20964 秒致 writer failed、0 字节），音视频各自重定时间轴从 0 开始并吸收 pts 跳变，DONE 带 firstVideoRawPts/firstAudioRawPts/ptsJumps。单测 25/25，需打包一次真机实录验证。
+- 2026-12-21 录制预览防冻结：预览帧回送与 writer 状态解耦（writer 失败也先发预览帧），writer 一失败 helper 立刻收尾退出、界面马上恢复预览并显示错误，不再冻住假录制；主进程 3 秒不退 kill 兜底。单测 26/26，需打包一次真机实录验证。
+
+- 录制清晰度（2026-12-21）：按摄像头原生最高格式录（2K 摄像头录 2560x1440/20Mbps，不再降 1080），帧率范围须真含 30fps（此前录出 25fps），录制中预览升 1280 宽/JPEG 0.85（此前 960/0.72 拉伸糊），日志记录 formatSubtype/formatMaxFps。定焦摄像头（focusMode 空）软件无法对焦，清晰度还受距离/光线影响。
+- 2026-12-21 helper SIGKILL 防护：运行中覆盖打包后包内 helper 一 exec 被系统 SIGKILL（零输出）。录制/枚举启动前 pickHelper 逐个探活（list 0），被杀自动换桌面源码 helper；全被杀明说先 Cmd+Q 完全退出再打开。打包前仍须 Cmd+Q 旧 App。
+
+- 2026-12-21 录制修复：配置锁持有过 startRunning 防预设把 2K 格式改回 1080；writer 按首帧实际尺寸创建，尺寸对不上不再录制失败（-11800）。日志 RECORDING/DONE 含 chosenWidth/actualWidth 对账。
+
+- 2026-12-21：修复苹果摄像头录完停止后预览卡住 fps=0（旧 helper 迟到 exit 误判断开）与 4:3 格式显示不全（录制优先 16:9，iPhone 1920x1080，USB 仍 2560x1440）。

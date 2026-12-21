@@ -20,5 +20,7 @@
 	<string>摄像头检测需要访问摄像头以预览画面。</string>
 	<key>NSCameraUseContinuityCameraDeviceType</key>
 	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>摄像头检测录制视频时需要访问麦克风，把声音录进视频。</string>
 </dict>
 </plist>

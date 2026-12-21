@@ -8,8 +8,45 @@ const net = require('net')
 const os = require('os')
 const fs = require('fs')
 const { spawn, execFile } = require('child_process')
+const { saveRecordingMp4 } = require('./recording-save.cjs')
+const { createRecordingStream } = require('./recording-stream.cjs')
 let win
 let quitting = false
+// 数据目录统一（2026-12-21）：~/Library/Application Support/CameraTool/（logs/debug.log）。
+// 旧名残留：界面曾写死 camera-check-v2、Electron 默认 userData=camera-tool，工程改名后
+// 日志/known-devices 还散在旧目录。现一次性迁移合并（日志追加、设备去重、恢复文件复制），
+// 旧目录保留备份不删，marker 防重复追加/已删设备复活。appId 不改，保摄像头/麦克风权限。
+const DATA_DIR_NAME = 'CameraTool'
+const LEGACY_DATA_NAMES = ['camera-check-v2', 'camera-tool', 'camera-check', '摄像头检测']
+function dataDir() { return path.join(app.getPath('appData'), DATA_DIR_NAME) }
+function migrateDataDir() {
+  const dir = dataDir(), marker = path.join(dir, '.data-dir-migrated.json')
+  try { fs.mkdirSync(path.join(dir, 'logs'), { recursive: true }) } catch {}
+  try { app.setPath('userData', dir) } catch {}
+  if (fs.existsSync(marker)) return
+  const appData = app.getPath('appData')
+  let devices = [], ignored = []
+  try { const d = JSON.parse(fs.readFileSync(path.join(dir, 'known-devices.json'), 'utf8')); devices = d.devices || []; ignored = d.ignored || [] } catch {}
+  const seen = new Set(devices.map(d => d.uniqueID || d.label))
+  for (const name of LEGACY_DATA_NAMES) {
+    const old = path.join(appData, name)
+    for (const rel of ['debug.log', path.join('logs', 'debug.log')]) {
+      try { const c = fs.readFileSync(path.join(old, rel)); if (c.length) fs.appendFileSync(path.join(dir, 'logs', 'debug.log'), c) } catch {}
+    }
+    try { const d = JSON.parse(fs.readFileSync(path.join(old, 'known-devices.json'), 'utf8'))
+      for (const dev of d.devices || []) { const k = dev.uniqueID || dev.label; if (k && !seen.has(k)) { seen.add(k); devices.push(dev) } }
+      ignored = [...new Set([...ignored, ...(d.ignored || [])])] } catch {}
+    for (const sub of ['recordings-recovery', 'recordings-tmp']) {
+      try { for (const f of fs.readdirSync(path.join(old, sub))) { const dst = path.join(dir, sub, f); fs.mkdirSync(path.dirname(dst), { recursive: true }); if (!fs.existsSync(dst)) fs.copyFileSync(path.join(old, sub, f), dst) } } catch {}
+    }
+    // Local Storage（界面设置/旧记录）只在新目录没有时复制
+    try { const src = path.join(old, 'Local Storage'), dst = path.join(dir, 'Local Storage')
+      if (fs.existsSync(src) && !fs.existsSync(dst)) fs.cpSync(src, dst, { recursive: true }) } catch {}
+  }
+  try { fs.writeFileSync(path.join(dir, 'known-devices.json'), JSON.stringify({ devices: devices.slice(0, 10), ignored: ignored.slice(-20) })) } catch {}
+  try { fs.writeFileSync(marker, JSON.stringify({ migratedAt: new Date().toISOString(), from: LEGACY_DATA_NAMES })) } catch {}
+}
+migrateDataDir()
 let popoutWin = null
 let prevBounds = null // 窗口模式前的窗口位置/大小，退出时恢复
 
@@ -233,8 +270,8 @@ ipcMain.handle('camera:scan-lan', async () => {
 })
 
 // 错误日志：debug 面板已关，界面不再展示每轮变量；只有错误提示/失败状态/未捕获异常
-// 追加落盘到 userData/debug.log。只追加写入：永不覆盖、永不清空、永不轮转改名。
-function debugLogFile() { return path.join(app.getPath('userData'), 'debug.log') }
+// 追加落盘到 CameraTool/logs/debug.log。只追加写入：永不覆盖、永不清空、永不轮转改名。
+function debugLogFile() { return path.join(dataDir(), 'logs', 'debug.log') }
 function appendDebugLog(line) {
   const f = debugLogFile()
   fs.mkdirSync(path.dirname(f), { recursive: true })
@@ -247,7 +284,7 @@ ipcMain.handle('debug:log', (_e, line) => {
 })
 // 已连过的设备存 userData 文件，不存 localStorage：包内界面与桌面热更新界面
 // 页面来源不同，localStorage 分区隔离，换来源记录就消失。
-function knownFile() { return path.join(app.getPath('userData'), 'known-devices.json') }
+function knownFile() { return path.join(dataDir(), 'known-devices.json') }
 ipcMain.handle('known:load', () => {
   try { const d = JSON.parse(fs.readFileSync(knownFile(), 'utf8')); return { ok: true, devices: d.devices || [], ignored: d.ignored || [] } }
   catch { return { ok: true, devices: [], ignored: [] } }
@@ -259,6 +296,39 @@ ipcMain.handle('known:save', (_e, data) => {
     return { ok: true }
   } catch (e) { return { ok: false, error: String(e && e.message ? e.message : e) } }
 })
+// 录制保存：MP4 直录直接落 Downloads；WebM 回退自动 ffmpeg 转 MP4，成功删临时 WebM 只交付 MP4
+ipcMain.handle('record:save-mp4', async (_e, payload) => {
+  try {
+    return await saveRecordingMp4({
+      data: payload?.data, filename: payload?.filename, mimeType: payload?.mimeType,
+      downloadsDir: app.getPath('downloads'), tmpDir: path.join(dataDir(), 'recordings-tmp'),
+      resourcesPath: process.resourcesPath, dirname: __dirname,
+      log: (tag, detail) => { try { appendDebugLog(`${new Date().toLocaleString('zh-CN', { hour12: false })} [${tag}] ${JSON.stringify(detail)}`) } catch {} }
+    })
+  } catch (e) {
+    try { appendDebugLog(`${new Date().toLocaleString('zh-CN', { hour12: false })} [录制保存失败] ${e && e.stack ? e.stack : e}`) } catch {}
+    return { ok: false, error: String(e && e.message ? e.message : e) }
+  }
+})
+// 长录制流式落盘：chunk 逐秒 append+fsync 到 userData/recordings-recovery/*.part.webm，
+// 渲染进程不堆 Blob；断电/崩溃后 sidecar 清单可恢复转 MP4。停录自动转 MP4 到下载目录。
+let recordStream = null
+function getRecordStream() {
+  if (!recordStream) recordStream = createRecordingStream({
+    recoveryDir: path.join(dataDir(), 'recordings-recovery'),
+    downloadsDir: app.getPath('downloads'),
+    resourcesPath: process.resourcesPath, dirname: __dirname,
+    log: (tag, detail) => { try { appendDebugLog(`${new Date().toLocaleString('zh-CN', { hour12: false })} [${tag}] ${JSON.stringify(detail)}`) } catch {} }
+  })
+  return recordStream
+}
+ipcMain.handle('record:stream-start', (_e, payload) => { try { return getRecordStream().start(payload || {}) } catch (e) { return { ok: false, error: String(e && e.message ? e.message : e) } } })
+ipcMain.handle('record:stream-append', (_e, payload) => { try { return getRecordStream().append(payload?.id, payload?.data) } catch (e) { return { ok: false, error: String(e && e.message ? e.message : e) } } })
+ipcMain.handle('record:stream-finish', async (_e, payload) => { try { return await getRecordStream().finish(payload?.id) } catch (e) { return { ok: false, error: String(e && e.message ? e.message : e) } } })
+ipcMain.handle('record:stream-abort', (_e, payload) => { try { return getRecordStream().abort(payload?.id) } catch (e) { return { ok: false, error: String(e && e.message ? e.message : e) } } })
+ipcMain.handle('record:recover-list', () => { try { return { ok: true, orphans: getRecordStream().listOrphans(), ...getRecordStream().disk() } } catch (e) { return { ok: false, error: String(e && e.message ? e.message : e), orphans: [] } } })
+ipcMain.handle('record:recover', async (_e, payload) => { try { return await getRecordStream().recover(payload?.id) } catch (e) { return { ok: false, error: String(e && e.message ? e.message : e) } } })
+ipcMain.handle('record:recover-discard', (_e, payload) => { try { return getRecordStream().discard(payload?.id) } catch (e) { return { ok: false, error: String(e && e.message ? e.message : e) } } })
 ipcMain.handle('debug:info', () => {
   const f = debugLogFile()
   try { return { ok: true, file: f, size: fs.statSync(f).size } }
@@ -273,13 +343,36 @@ process.on('unhandledRejection', e => { try { appendDebugLog(`${new Date().toLoc
 // 主 App+Plugin Helper 的 NSCameraUseContinuityCameraDeviceType 均已写入，
 // 仍枚举不到 iPhone —— Chromium 发现会话不含 continuityCamera 类型（已知 Chromium 问题）。
 // 按 Apple 手册改走原生 DiscoverySession([.continuityCamera,.external,.builtIn]) 枚举+取帧。
-function helperPath() {
-  const cands = [
+function helperCandidates() {
+  return [
     process.resourcesPath && path.join(process.resourcesPath, 'native', 'continuity-helper'),
     path.join(__dirname, 'native', 'continuity-helper'),
     path.join(os2.homedir(), 'Desktop', 'CameraTool', 'native', 'continuity-helper'),
-  ]
-  return cands.find(c => c && fs.existsSync(c)) || null
+  ].filter(c => c && fs.existsSync(c))
+}
+let goodHelperBin = null
+function helperPath() { return (goodHelperBin && fs.existsSync(goodHelperBin)) ? goodHelperBin : (helperCandidates()[0] || null) }
+// 运行中 cp -R 覆盖 .app 后，包内 helper 一 exec 就被系统 SIGKILL（签名失效，零输出）；
+// 启动前逐个探活（list 0），被杀就换桌面源码那份，绝不拿死二进制开录
+async function pickHelper() {
+  for (const bin of helperCandidates()) {
+    const alive = await new Promise(resolve => {
+      let done = false
+      const finish = v => { if (!done) { done = true; resolve(v) } }
+      let probe
+      try { probe = spawn(bin, ['list', '0']) } catch { return finish(false) }
+      probe.stdout.on('data', () => {})
+      probe.stderr.on('data', () => {})
+      probe.on('error', () => finish(false))
+      probe.on('exit', (code, signal) => {
+        if (signal) { try { appendDebugLog(`${new Date().toLocaleString('zh-CN', { hour12: false })} [helper探活被杀] ${JSON.stringify({ bin, signal })}`) } catch {} }
+        finish(!signal)
+      })
+      setTimeout(() => { try { probe.kill() } catch {}; finish(true) }, 4000)
+    })
+    if (alive) { goodHelperBin = bin; return bin }
+  }
+  return null
 }
 // 长驻 watch helper：DiscoverySession 一直活着等 iPhone 宣告。
 // 旧版每约 7 秒新起进程等 6 秒退出，会话反复拆建，iPhone 连连接提示都不出现
@@ -302,18 +395,18 @@ function ensureWatch(bin) {
   })
   let errText = ''
   watchProc.stderr.on('data', d => { errText += d; try { appendDebugLog(`${new Date().toLocaleString('zh-CN', { hour12: false })} [原生watch helper] ${String(d).trim()}`) } catch {} })
-  watchProc.on('exit', code => {
-    try { appendDebugLog(`${new Date().toLocaleString('zh-CN', { hour12: false })} [原生watch helper退出] code=${code} ${errText.trim()}`) } catch {}
+  watchProc.on('exit', (code, signal) => {
+    try { appendDebugLog(`${new Date().toLocaleString('zh-CN', { hour12: false })} [原生watch helper退出] code=${code} signal=${signal || ''} ${errText.trim()}`) } catch {}
     watchProc = null
-    const fail = { ok: false, error: `watch helper 退出 code=${code} ${errText.trim()}`, devices: [] }
+    const fail = { ok: false, error: `watch helper 退出 ${signal ? '信号 ' + signal : 'code=' + code} ${errText.trim()}`, devices: [] }
     const waiters = watchWaiters; watchWaiters = []
     waiters.forEach(w => w(fail))
   })
 }
 ipcMain.handle('native:list', async () => {
   if (process.platform !== 'darwin') return { ok: false, error: '原生连续互通只支持 macOS', devices: [] }
-  const bin = helperPath()
-  if (!bin) return { ok: false, error: '原生 helper 未编译：打包命令会先跑 scripts/build-native.sh', devices: [] }
+  const bin = await pickHelper()
+  if (!bin) return { ok: false, error: '原生 helper 被系统杀掉（SIGKILL，多为运行中覆盖打包）：先 Cmd+Q 完全退出本 App 再重新打开', devices: [] }
   ensureWatch(bin)
   if (watchLatest) return watchLatest
   // 首次等第一行快照（会话刚建，iPhone 宣告需要时间），最多等 8 秒
@@ -329,9 +422,10 @@ ipcMain.handle('native:start', (e, uniqueID) => {
   const bin = helperPath()
   if (!bin) return { ok: false, error: '原生 helper 未编译' }
   stopNative()
-  nativeProc = spawn(bin, ['stream', String(uniqueID || '')])
+  const proc = spawn(bin, ['stream', String(uniqueID || '')])
+  nativeProc = proc
   const wc = e.sender
-  nativeProc.stdout.on('data', chunk => {
+  proc.stdout.on('data', chunk => {
     nativeBuf = Buffer.concat([nativeBuf, chunk])
     for (;;) {
       const nl = nativeBuf.indexOf(10); if (nl < 0) break
@@ -345,9 +439,142 @@ ipcMain.handle('native:start', (e, uniqueID) => {
     }
   })
   let errText = ''
-  nativeProc.stderr.on('data', d => { errText += d; if (!wc.isDestroyed()) wc.send('native:log', String(d).trim()) })
-  nativeProc.on('exit', code => { nativeProc = null; if (!wc.isDestroyed()) wc.send('native:exit', { code, error: errText.trim() }) })
+  proc.stderr.on('data', d => { errText += d; try { appendDebugLog(`${new Date().toLocaleString('zh-CN', { hour12: false })} [原生stream helper] ${String(d).trim()}`) } catch {} if (!wc.isDestroyed()) wc.send('native:log', String(d).trim()) })
+  // 只认当前进程的退出：重启预览/录制接管时旧 helper 被杀的 exit 迟到，
+  // 若无条件上报，界面会误判断开、清 fps 定时器，预览冻住 fps=0（真机 22:25/22:29 实测）
+  proc.on('exit', code => { if (nativeProc !== proc) return; nativeProc = null; if (!wc.isDestroyed()) wc.send('native:exit', { code, error: errText.trim() }) })
   return { ok: true }
 })
 ipcMain.handle('native:stop', () => { stopNative(); return { ok: true } })
 app.on('before-quit', stopNative)
+
+// ===== 原生录制（AVFoundation + 硬件 H.264/AAC 直写 MP4）=====
+// Chromium MediaRecorder 真机实测不可用：63 秒墙钟只剩 2.998 秒成片（VP9 软件编码顶满 CPU）。
+// 本地摄像头/iPhone 录制走 helper record 模式，边录边落盘 MP4，预览帧回送渲染层；
+// 网络监控画面仍走渲染层 MediaRecorder 回退。
+let nativeRecord = null
+function recordStamp(d = new Date()) {
+  const p = n => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}-${p(d.getHours())}-${p(d.getMinutes())}-${p(d.getSeconds())}`
+}
+function diskFree() {
+  try { const s = fs.statfsSync(app.getPath('downloads')); return Number(s.bavail) * Number(s.bsize) } catch { return 0 }
+}
+ipcMain.handle('record:native-start', async (e, payload) => {
+  if (process.platform !== 'darwin') return { ok: false, error: '原生录制只支持 macOS' }
+  if (nativeRecord) return { ok: false, error: '已在录制中' }
+  const bin = await pickHelper()
+  if (!bin) return { ok: false, error: '原生 helper 被系统杀掉（SIGKILL，多为运行中覆盖打包）：先 Cmd+Q 完全退出本 App 再重新打开' }
+  const free = diskFree()
+  if (free && free < 500 * 1024 * 1024) return { ok: false, error: `磁盘剩余空间不足（${Math.round(free / 1024 / 1024)}MB），先清理再录` }
+  const file = path.join(app.getPath('downloads'), `摄像头录制-${recordStamp()}.mp4`)
+  const camera = String(payload?.cameraUniqueID || payload?.cameraLabel || '')
+  const mic = String(payload?.micLabel || '-')
+  if (!camera) return { ok: false, error: '没指定要录的摄像头' }
+  stopNative() // 预览 helper 与录制 helper 不能同时占同一台摄像头
+  const proc = spawn(bin, ['record', camera, mic, file])
+  const wc = e.sender
+  const rec = { proc, file, startedAt: Date.now(), buf: Buffer.alloc(0), errBuf: '', info: null, done: null, error: '', lastLines: [], progressTimer: null, startResolve: null, stopResolve: null }
+  nativeRecord = rec
+  const logRec = (tag, detail) => { try { appendDebugLog(`${new Date().toLocaleString('zh-CN', { hour12: false })} [${tag}] ${JSON.stringify(detail)}`) } catch {} }
+  proc.stdout.on('data', chunk => {
+    rec.buf = Buffer.concat([rec.buf, chunk])
+    for (;;) {
+      const nl = rec.buf.indexOf(10); if (nl < 0) break
+      const head = rec.buf.slice(0, nl).toString()
+      const m = head.match(/^FRAME (\d+) (\d+) (\d+)$/)
+      if (!m) { rec.buf = rec.buf.slice(nl + 1); continue }
+      const len = Number(m[1]); if (rec.buf.length < nl + 1 + len) break
+      const jpeg = rec.buf.slice(nl + 1, nl + 1 + len)
+      rec.buf = rec.buf.slice(nl + 1 + len)
+      if (!wc.isDestroyed()) wc.send('native:frame', { w: Number(m[2]), h: Number(m[3]), data: 'data:image/jpeg;base64,' + jpeg.toString('base64') })
+    }
+  })
+  proc.stderr.on('data', d => {
+    rec.errBuf += d
+    let nl
+    while ((nl = rec.errBuf.indexOf('\n')) >= 0) {
+      const line = rec.errBuf.slice(0, nl).trim(); rec.errBuf = rec.errBuf.slice(nl + 1)
+      if (!line) continue
+      rec.lastLines.push(line); if (rec.lastLines.length > 20) rec.lastLines.shift()
+      const sp = line.indexOf(' ')
+      const tag = sp > 0 ? line.slice(0, sp) : line
+      let obj = {}
+      try { obj = JSON.parse(line.slice(sp + 1)) } catch { obj = { text: line } }
+      if (tag === 'RECORDING') {
+        rec.info = obj; logRec('原生录制开始', obj)
+        if (rec.startResolve) { rec.startResolve({ ok: true, file, freeBytes: diskFree(), ...obj }); rec.startResolve = null }
+      } else if (tag === 'DONE') {
+        rec.done = obj; logRec('原生录制完成', obj)
+      } else if (tag === 'ERROR') {
+        rec.error = obj.error || line; logRec('原生录制错误', obj)
+        if (rec.startResolve) { rec.startResolve({ ok: false, error: rec.error }); rec.startResolve = null }
+        else if (!rec.stopResolve) {
+          // 录制中途出错：helper 应立刻收尾退出（exit 时通知界面恢复预览）；
+          // 3 秒还不退就杀掉，绝不让界面冻在假录制状态（真机冻结 12.5 秒的教训）
+          setTimeout(() => { if (nativeRecord === rec && !rec.stopResolve) { try { rec.proc.kill() } catch {} } }, 3000)
+        }
+      } else logRec('原生录制helper', { line })
+    }
+  })
+  proc.on('exit', (code, signal) => {
+    if (rec.progressTimer) clearInterval(rec.progressTimer)
+    const exitDesc = signal ? `信号 ${signal}` : `code=${code}`
+    logRec('原生录制helper退出', { code, signal: signal || '', lastLines: rec.lastLines.slice(-5) })
+    const wasCurrent = nativeRecord === rec
+    if (wasCurrent) nativeRecord = null
+    if (rec.startResolve) { rec.startResolve({ ok: false, error: rec.error || `录制 helper 退出（${exitDesc}）` }); rec.startResolve = null }
+    if (rec.stopResolve) {
+      const d = rec.done || {}
+      let bytes = Number(d.bytes) || 0
+      try { bytes = fs.statSync(file).size } catch {}
+      const seconds = Number(d.seconds) || Math.round((Date.now() - rec.startedAt) / 1000)
+      const ok = code === 0 && bytes > 0 && Number(d.frames) > 0 && !rec.error
+      // 对账：30fps 录制 frames 应≈seconds*30，低于一半说明严重丢帧/卡顿，不能报无警告成功
+      const warnings = []
+      if (seconds >= 5 && Number(d.frames) < seconds * 15) warnings.push(`帧数异常：${seconds} 秒只录到 ${d.frames} 帧（正常约 ${seconds * 30} 帧），画面可能卡顿`)
+      if (!(Number(d.audioBuffers) > 0)) warnings.push('没有采到音频数据，检查 DJI 接收器/麦克风开关')
+      if (Number(d.droppedVideo) > Number(d.frames) * 0.1) warnings.push(`丢帧 ${d.droppedVideo} 帧`)
+      const result = ok
+        ? { ok: true, file, bytes, seconds, frames: d.frames, audioBuffers: d.audioBuffers, droppedVideo: d.droppedVideo, droppedAudio: d.droppedAudio, audioStartOffsetMs: d.audioStartOffsetMs, warning: warnings.join('；'), camera: d.camera, mic: d.mic, width: d.width, height: d.height, actualWidth: d.actualWidth, actualHeight: d.actualHeight, freeBytes: diskFree() }
+        : { ok: false, file: bytes > 0 ? file : '', bytes, seconds, error: rec.error || `录制失败（${exitDesc}）frames=${d.frames || 0} bytes=${bytes}` }
+      logRec('原生录制停止结果', result)
+      rec.stopResolve(result); rec.stopResolve = null
+    } else if (code !== 0 && wasCurrent && !wc.isDestroyed()) {
+      wc.send('record:native-error', { error: rec.error || `录制 helper 退出（${exitDesc}）`, file })
+    }
+  })
+  rec.progressTimer = setInterval(() => {
+    if (wc.isDestroyed()) return
+    let bytes = 0; try { bytes = fs.statSync(file).size } catch {}
+    wc.send('record:native-progress', { bytes, freeBytes: diskFree(), seconds: Math.floor((Date.now() - rec.startedAt) / 1000) })
+  }, 1000)
+  return new Promise(resolve => {
+    rec.startResolve = resolve
+    setTimeout(() => {
+      if (rec.startResolve) {
+        rec.startResolve = null
+        try { proc.stdin.write('STOP\n') } catch {}
+        resolve({ ok: false, error: '原生录制启动超时（10 秒没收到 RECORDING），已停止' })
+      }
+    }, 10000)
+  })
+})
+ipcMain.handle('record:native-stop', async () => {
+  const rec = nativeRecord
+  if (!rec) return { ok: false, error: '没有正在进行的原生录制' }
+  return new Promise(resolve => {
+    rec.stopResolve = resolve
+    try { rec.proc.stdin.write('STOP\n') } catch {}
+    setTimeout(() => {
+      if (rec.stopResolve) {
+        rec.stopResolve = null
+        try { rec.proc.kill() } catch {}
+        let bytes = 0; try { bytes = fs.statSync(rec.file).size } catch {}
+        resolve({ ok: bytes > 0, file: rec.file, bytes, seconds: Math.round((Date.now() - rec.startedAt) / 1000), error: bytes > 0 ? '' : '停录超时且文件为空' })
+        if (nativeRecord === rec) nativeRecord = null
+      }
+    }, 20000)
+  })
+})
+app.on('before-quit', () => { if (nativeRecord) { try { nativeRecord.proc.stdin.write('STOP\n') } catch {} } })

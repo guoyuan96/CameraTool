@@ -159,3 +159,120 @@
 ## 2026-12-21 版本号/检查更新/DMG
 - 此前有版本号但界面不显示、无检查更新、DMG 产物名不带版本且无发布配置。现界面显示 v1.0.0，手动检查更新查 `guoyuan96/CameraCheck` Releases（私有/无 Release 时 404 如实提示），DMG 配置补齐。单测补版本号比对与 404/新版/最新版判定（假 fetch）。
 - 2026-12-21 改名 CameraTool：文件夹/仓库/热更新路径/检查更新同步改名，旧名仅保留在本日志历史条目中；appId `com.guoyuan.camera-check` 与 userData 目录不改，避免权限与记录丢失。主进程路径改动需打包一次。
+
+## 2026-12-21 启动自检/渲染测试 + 全局错误弹框
+- 此前只有单测，没有「界面真渲染出来」的自动检查，空白页/启动抛错只能靠打开 App 才发现；未捕获错误也只写 debug.log，界面上看不见，用户不知道出错了。
+- 新增 scripts/render-check.cjs + `npm run test:render`（先 build 再检查）：Electron 无头（show:false、backgroundThrottling:false；Linux 无 DISPLAY 自动套 xvfb-run，Mac/Windows 直接跑）加载 renderer-dist/index.html，收集 console error，断言 DOM 含「摄像头检测/摄像头来源/已连过的设备/检查更新」、#app 非空、无全局错误弹框；空白页/缺标记/console error/弹框出现一律 exit 非 0。可设 ELECTRON_BIN 指定 electron 二进制（VM 里本项目 electron 未下载完整，实跑借用 proxy-app 同版 v33）。
+- 全局错误弹框（src/main.js 入口层）：try/catch mount + window error + unhandledrejection + Vue errorHandler，统一弹 DOM 框显示错误信息（地址密码打码、同错 10 秒去重、防递归、可点「知道了」关闭），同时经 window.api.debugLog（主进程 debug:log）按 App.vue writeLog 同格式追加写 debug.log；无 api 时只弹框。删 App.vue 里重复的 window error/unhandledrejection 监听，避免同错记两遍。业务错误（没设备/被拒绝/断开/资源加载失败）不弹框，仍只由 writeLog 写日志。
+- 验证：npm test 8/8、npm run build 通过（12 modules）；test:render 实跑 PASS（标记全在、页面文字 237 字、无 console error、无弹框，VM dbus 噪声与页面无关）；另用临时 harness 触发未处理 Promise 拒绝，弹框出现、密码打码、debugLog 通道收到「[未处理Promise拒绝]」行、点关闭可关。界面改动热更新生效，不用打包；未验证：真机热刷新后弹框实感、Mac 上 test:render（无 xvfb 直接跑路径）。
+
+## 2026-12-21 摄像头打包失败
+- 现象：vite 成功，swiftc 报 AVCaptureSessionInterruptionReasonKey unavailable in macOS。根源该键仅 iOS/macCatalyst。修复删 reason 读取，只写 INTERRUPTED。
+
+## 2026-12-21 iPhone 预览画面太近、脸显示不全
+- 现象：iPhone 连接后预览像开了倍速，脸无法显示完整。
+- 根因：不是 iPhone 变焦。普通预览框固定高 340px、宽约 868px（约 2.55:1），video 用 `object-fit:cover` 填满宽框，16:9 画面上下被裁约三成；原生连续互通/LAN 的 `.lan-img` 此前还没有宽高/object-fit 样式，图片按原始尺寸放进 overflow:hidden 框里会被裁得更狠。全屏/独立窗同样 cover 裁切。
+- 修复：预览框改 `width:100%;aspect-ratio:16/9`；`.frame video,.frame .lan-img` 及全屏/独立窗普通画面改 `object-fit:contain` 完整显示（比例不一致留黑边）；圆形头像保留 cover。约束分辨率（ideal 3840×2160）和 native 帧尺寸未动，它们决定清晰度不决定裁切。
+- 验证：单测 9/9（新增 preview contain no crop 回归）、构建通过、渲染测试 PASS，构建 CSS 含 contain/aspect-ratio。未验证：真机 iPhone 画面完整显示实感。
+
+## 2026-12-21 海康聚焦不清 + iPhone 后置哪个镜头
+- 现象：海康 USB 摄像头画面裁切好但聚焦不清；问 iPhone 后置到底哪个镜头。
+- 根源：代码完全没有对焦控制（没读 focusMode/focusDistance/zoom 能力、没 applyConstraints 对焦），能力也不落盘，无法判断定焦还是没开自动对焦。helper 只输出设备名/modelID/最大宽高，不输出 position/deviceType/constituentDevices，读不出镜头构成。
+- 修复：打开时全量能力+设置写 debug.log；continuous 默认开、manual 滑杆、pointsOfInterest 点画面对焦、定焦如实显示；helper 补 position/deviceType/isVirtualDevice/constituentDevices/activeFormat FOV，界面+main 落盘。
+- 验证：单测 11/11、构建通过、渲染 PASS。真机海康是否支持对焦、iPhone constituentDevices 是否为空，需打包后看 debug.log。
+
+## 2026-12-21 videoFieldOfView macOS 不可用
+- 现象：真机打包 swiftc 报错 videoFieldOfView API_UNAVAILABLE(macos)。
+- 根因：加 iPhone 镜头 FOV 日志时用了 iOS 字段。
+- 修复：删 fov/maxFov 字段及界面引用，单测加回归断言禁止再出现。
+
+## 2026-12-21 constituentDevices/isVirtualDevice macOS 不可用
+- 现象：真机打包 swiftc 报错 constituentDevices API_UNAVAILABLE(macos)。
+- 根因：加 iPhone 镜头构成日志时用了 iOS 字段；isVirtualDevice 同样 macOS 不可用，一并删。编译期错误 try-catch 抓不到。
+- 修复：删两字段及界面日志引用，单测回归禁止 .constituentDevices/.isVirtualDevice/videoFieldOfView 再出现；全文件审计其余 API（DiscoverySession/position/deviceType/manufacturer/activeFormat/wasInterruptedNotification 等）均为 macOS 可用。
+
+## 2026-12-21 2K USB 摄像头 MP4 EncodingError 只剩 WebM
+- 现象：MP4 编码失败自动 WebM(VP9)，用户要 MP4 录课。
+- 根因：旧代码只试一种 avc1+mp4a.40.2 就放弃 MP4；2K 原始尺寸/奇数尺寸、音频采样率都可能让 Mac 硬件 H.264/AAC 编码器运行时拒绝，isTypeSupported=true 不保证能录。
+- 修复：五种 MP4 mime 变体逐个试；MP4 流缩到偶数≤1920x1080、音频 ideal 48kHz、8Mbps；3 秒无数据换下一种；全候选/源参数/失败 message 写 debug.log。单测 12/12。未验证真机 2K 是否 MP4 成功，需热更新后实录看日志。
+
+## 2026-12-21 成功后残留失败提示
+- 现象：已连设备连上有画面，仍显示打开摄像头失败。根因：成功路径未清 error，迟到失败可覆盖。修复：markPreviewSuccess 清错误，running 时迟到失败只落日志。
+
+## 2026-12-21 MP4 仍失败只剩 WebM + 选了摄像头麦
+- 现象：五种 MP4 mime 全 EncodingError/未知错误后 WebM(VP9)；声音来自 Default - 2K USB Camera-Audio。
+- 真机 debug.log（camera-tool/debug.log 20:36）：source 2560x1440/30fps，mp4Size 1920x1080，audio sampleRate=16000 channelCount=1；avc1.640028/42E01E/avc1+mp4a.40.2 均 Encoder initialization failed，裸 video/mp4 选 avc1+opus 后无数据。根因是 16kHz 单声道音频让 AAC 编码器初始化失败，ideal 48kHz 约束压不过设备原生采样率。
+- 修复：MP4 流音频经 AudioContext 重采样 48000Hz；仍失败回退 WebM 时，record:save-mp4 主进程用打包 ffmpeg 转 libx264+aac/48kHz/+faststart MP4 到下载目录，成功删临时 WebM 只交付 MP4，失败保留 WebM 明说。recording-save.cjs 独立模块，package files+extraResources ffmpeg-bin。实测 VP9+Opus(16k) 转出 h264+aac 48kHz，临时 WebM 已删。
+- 麦克风根因：旧逻辑先开系统默认再找标签含 dji 的设备，DJI 标签不含 dji（如 Wireless Mic Rx）或 exact 打开失败时静默保留 Default-2K。修复：先枚举，pickMicInput 按 DJI/大疆/mic mini/wireless mic/receiver/rx 第一、同组摄像头/iPhone 麦兜底、系统默认最后；候选/原因/实际来源/失败写日志，界面保存状态显示实际来源。
+- 验证：单测 16/16，vite build，渲染 PASS，真实 ffmpeg 转码 ffprobe h264+aac。未验证：真机打包后 48k 重采样直录 MP4、打包内 darwin-arm64 ffmpeg 转码、DJI 接收器实际被选中。需打包一次，不打 DMG。
+
+## 2026-12-21 MP4 逐个试错 + canvas 缩放导致 50 秒只录 3 秒
+- 现象：Wireless Mic Rx 已选对，但 MP4 编码失败（未知错误）后 WebM 录制延迟大，50 秒只录上 3 秒。
+- 日志证据：20:43:42 源 2560×1440/30、音频 48000Hz/2ch；四种 MP4 候选 20:43:45/48/51/54 各 3 秒无数据回退；WebM 20:43:54 开始、20:44:44 停止，输入 70,800,496 字节，转出 MP4 仅 2.998 秒（视频 75 帧/2.5 秒）。
+- 根因：不是摄像头不支持录制。MP4 试错白丢 12 秒；MP4 用的 canvas 1920×1080 缩放定时器在 WebM 录制期间未停，叠加 2K VP9 软件编码（12Mbps）CPU 顶满，帧大量丢弃、时间戳压缩。
+- 修复：删 MP4 逐个试错与 canvas 缩放/音频重采样；录制时原轨 applyConstraints 降 1920×1080/30、停录恢复；VP8 优先 6Mbps 直接录；停录 ffmpeg h264_videotoolbox 硬件转 MP4，失败回退 libx264。单测 16/16、构建/渲染通过；真机时长完整性待复测。
+
+## 2026-12-21 长录制堆内存（50 分钟/1 小时不可用）
+- 现象：用户指出录 50 秒只是测试，录课要 50 分钟/1 小时，摄像头 App 是生产力工具不是 demo。
+- 根因：ondataavailable 把 chunk 全 push 进 recordChunks 数组，停录 new Blob + arrayBuffer 整包 IPC；6Mbps×3600s≈2.7GB 全在渲染进程内存，长录制必卡死/崩溃且崩溃全丢。
+- 修复：recording-stream.cjs 流式落盘（append+fsync/秒、sidecar 状态、孤儿扫描恢复转 MP4/丢弃、statfs 剩余空间）；渲染进程串行队列+8MB 背压 pause/resume；界面显示录制文件大小/磁盘剩余，<500MB 自动停录保已录；旧主进程无通道才退回内存 chunks 并需打包。单测 18/18，vite build 过。未验证：真机打包后 50 分钟实录时长/文件完整、断电恢复实感。
+
+## 2026-12-21 开始录制失败 TypeError（实际录上却报错）
+- 真机 debug.log 20:56:41：流式会话已开，紧接着「开始录制失败：TypeError」；但录制实际跑了 12 秒、落盘 8.8MB 并转出 MP4，界面却先报失败、停录后又报转码，用户看到自相矛盾。
+- 根因：startAttempt 是异步（先 await 主进程开流式文件），调用处没 await 就读 recorder.mimeType，此时 recorder 还是 null 抛 TypeError，外层 catch 还误停了麦克风。
+- 附带：落盘队列用可变的 recordStreamId，停录置空后迟到 chunk 以空 id 落盘报「录制会话不存在」；knownSave 传 Vue 响应式代理走 IPC 报 An object could not be cloned（pollApple 失败）。
+- 修复：await startAttempt 后再设录制状态/读 recorder；chunk 捕获 sid；knownSave 转普通对象；开始录制失败写完整堆栈到 debug.log。单测 19/19。
+
+## 2026-12-21 取消录制功能（用户决定）
+- 现象：真机录 1 分 03 秒画面卡住、无声音、模糊，用户决定别录了，摄像头只做直播预览检测（微信视频/视频会议能看到人、能说话）。
+- 处理：RECORDING_ENABLED=false 关入口——删录制按钮、恢复条、录制统计，toggleRecord 直接返回，启动不再查未完成录制；录制代码保留可恢复。单测新增回归锁。
+
+## 2026-12-21 录 63 秒卡住无声模糊（MediaRecorder 软件编码顶满）
+- 现象：用户录 1 分 03 秒，画面卡住看不成、没有声音、模糊；一度说别录了，随后澄清是功能做不好、不是想取消录制。上一条「取消录制」处理作废，入口恢复。
+- 日志证据：debug.log 20:43:33 源 2560×1440/30 定焦；20:43:41 麦选对 Wireless Mic Rx 48kHz/2ch；20:43:45/48/51/54 四种 MP4 mime 各 3 秒无数据回退；20:43:54 WebM(VP9) 开始，20:44:44 停止（墙钟 63 秒），输入 70,800,496 字节转出 MP4 仅 812,679 字节/2.998 秒。20:56 VP8 录 12 秒转码又花 31 秒、输出 46MB，软件编码/转码路线整体不可用。
+- 根因：Chromium MediaRecorder 在 Mac 上 MP4 硬件编码运行时被拒，VP8/VP9 是软件编码，1080p/2K 实时编码顶满 CPU，帧丢弃、时间戳压缩、音频跟不上。摄像头只供画面，录不好是 App 编码路线问题。
+- 修复：本地摄像头/iPhone 改原生 AVFoundation：helper record 模式选 1920×1080/30 格式，AVAssetWriter 硬件 H.264 12Mbps + AAC 48kHz 直写 MP4（fragment 10 秒边录边落盘），DJI 麦按名字匹配、找不到报错不静默换麦，录制回送预览帧、停录恢复预览，DONE 回报 frames/audioBuffers/dropped 供对账。网络画面保留 MediaRecorder 回退。
+- 验证：单测 20/20（原生录制回归锁），vite build 过；VM 无 Electron 二进制，render-check 未跑；Swift 无法在 VM 编译，需真机打包时 swiftc 验证并实录 63 秒以上对账时长/声音/清晰度。
+
+## 2026-12-21 打包失败：.inputPriority macOS 不可用
+- 现象：打包五app脚本中 CameraTool 退出码 1，其余四 App 成功；日志一堆 deprecated 警告后失败，用户以为警告导致失败。
+- 真因：日志唯一 error 是 native/continuity-helper.swift:344 `session.sessionPreset = .inputPriority`，该预设 API_UNAVAILABLE(macos)，iOS 专属；deprecated 警告不影响编译。原生录制代码在 VM 无法 swiftc 验证，漏了这个 macOS 不可用 API（同类坑：constituentDevices/videoFieldOfView）。
+- 修复：改 macOS 可用预设，1920×1080 用 .hd1920x1080（canSetSessionPreset 先判），否则 .high/.medium；回退格式上限 2560×1440 降到 1920×1080 与 writer 对齐；.builtInMicrophone 换 .microphone 消警告。单测新增回归锁 .inputPriority 不得再出现。
+- 未验证：真机重新打包 swiftc 是否全过、实录时长/声音/清晰度。
+
+## 2026-12-21 录制 helper 退出 code=null（帧率时长越界崩溃）
+- 真机证据：21:08:52 起多次「开始录制失败：录制 helper 退出 code=null」；debug.log helper stderr 为 NSInvalidArgumentException: setActiveVideoMinFrameDuration Not supported，支持范围 30.00-30.00 (1000000/30000030)，tried to set maxFrameRate to 30 (1/30)。code=null 是被信号杀死（SIGABRT），不是正常退出。
+- 根因：原生录制硬设 CMTime(1,30)，与设备精确帧率 30.00003 不一致且不在支持范围内，AVFoundation 抛 ObjC 异常，Swift 无法 catch。
+- 修复：选最接近 30fps 的 videoSupportedFrameRateRanges，用 min/maxFrameDuration 端点钳制；主进程 exit 处理带 signal，日志记 code/signal/最后 5 行，界面提示显示信号名。单测回归禁止硬设 1/30。
+- 未验证：真机重新打包后实录时长/声音/清晰度。
+
+## 2026-12-21 原生录制再审计（下一个会卡/假成功/丢尾的点）
+- 预览堵队列：1080p JPEG 编码在录制串行队列上做，十几毫秒堵住 writer append，背压丢帧，长录制越录越卡。修复：独立 preview 队列、忙丢预览帧、缩到 960 宽、stdout 加锁。
+- 假成功：RECORDING 在 session.startRunning 后立刻发，摄像头被占/无帧时界面也显示录制中、文件为空。修复：首帧 append 成功才发，带 actualWidth/actualHeight。
+- 断开丢尾：录制模式无中断/断开观察者，设备断了界面还显示录制中，停录才发现只录一截且无原因。修复：wasInterrupted/runtimeError/摄像头与麦克风 wasDisconnected 统一 finishRecording 收尾保文件并报 ERROR；finishWriting 超时 15 秒明说。
+- 音画错位：排队早期音频 pts 早于会话起点也会写入。修复：丢弃并计 droppedAudio，DONE 报 audioStartOffsetMs。
+- 格式风险：MJPEG 1080p 要 CPU 解码；奇数尺寸 H.264 writer 失败；session 预设可能改掉 activeFormat 与 writer 尺寸不一致。修复：优先非 MJPEG、偶数尺寸、commit 后再应用一次格式。
+- 对账：主进程 frames<seconds×15（30fps 应≈seconds×30）/无音频/丢帧>10% 界面警告，不再无警告报成功。
+- 验证：单测 23/23、vite build 过。未验证：真机 swiftc 编译、实录 >63 秒及 50 分钟-1 小时长录、音画同步实感。
+- 2026-12-21 数据目录统一：`~/Library/Application Support/CameraTool/`，日志 `logs/debug.log`，known-devices 在根目录。旧 `camera-check-v2`（界面写死）/`camera-tool`（Electron默认）一次性迁移合并，旧目录保留备份，marker 防重复。appId 不改保权限。主进程改动需打包一次。
+- 2026-12-21 21:57 真机保存 MP4 失败：2K USB Camera + Wireless Mic Rx，录 12.5 秒，frames=5、audioBuffers=13、bytes=0、writerStatus=3、seconds=20964.289、audioStartOffsetMs=20964210，下载目录无 MP4。根因：首帧视频 pts 接近 0，后续视频/音频 pts 是主机时钟（开机以来约 20964 秒），旧代码 startSession(atSourceTime: 首帧 pts) 后第二帧时间跳 5.8 小时，AVAssetWriter 立即 failed（The operation could not be completed）。修复：音视频各自用 CMSampleBufferCreateCopyWithNewTiming 重定时间轴从 0 开始，pts 跳变 >2 秒或倒退时吸收跳变只前进一帧时长，单调性兜底；DONE 新增 firstVideoRawPts/firstAudioRawPts/ptsJumps 对账，writer 错误带 domain/code。单测 25/25。Swift 真机编译/实录未验证，需打包一次。
+- 2026-12-21 21:59 点录制画面卡住不动：与上一条同一次真机录制（21:56:47 开始，writer 当秒 failed）。根因：RecordSink.captureOutput 在 writer.status==.failed 时提前 return，预览 JPEG 回送在 return 之后，writer 一失败预览帧再也不发，界面冻住；且 helper 不退出、主进程收到 ERROR 只记日志不通知界面，假录制挂了 12.5 秒用户停录才知道只录 5 帧。修复：预览帧抽成 sendPreview 在 writer 检查之前无条件先发（画面与录制成败解耦）；writer 失败/startWriting 失败触发 onWriterFailed 立刻 finishRecording 退出（全局队列调，避开录制队列 queue.sync 死锁），startRunning 挪到回调接线之后；主进程录制中途收到 ERROR 后 3 秒 helper 不退就 kill 兜底，exit 通知界面恢复预览+显示错误。单测 26/26。Swift 真机编译/实录未验证，需打包一次。
+
+## 2026-12-21 录制不清楚
+真机日志：源 2560x1440/30，录制被压 1920x1080、实际 25fps（811帧/32.4秒）、12Mbps，录制中预览仅 960 宽 JPEG 0.72。修复：原生最高格式（≤2560x1440）录制 20Mbps、选帧率范围真含 30 的格式、预览 1280/0.85、日志加 formatSubtype。未真机验证。
+
+## 2026-12-21 22:04 开始录制失败 helper SIGKILL
+真机日志：22:03:57 打包覆盖 .app（app.asar/helper 修改时间），22:04:01 运行中的 watch helper 连收 SIGKILL，22:04:15/22:04:24 录制 helper 一 spawn 即 SIGKILL、lastLines 空。主进程 kill() 默认 SIGTERM 不是 SIGKILL，3 秒兜底未触发（无 ERROR 先行）——是运行中 cp -R 覆盖 .app 后包内二进制签名失效，系统 exec 即杀。修复：pickHelper 启动前探活逐个候选（包内→源码目录→桌面源码），被杀换下一份并记 [helper探活被杀]；全死提示 Cmd+Q 重开。未真机验证，需打包一次（打包前 Cmd+Q）。
+
+## 2026-12-21 22:09 原生录制连录 7 次全失败（writer 尺寸与实际帧不一致 -11800）
+- 现象：点开始录制没效果/失败，22:09:10–22:09:55 连录 7 次全部 0 字节。debug.log：选定 width=2560 height=1440，实际帧 actualWidth=1920 actualHeight=1080，frames=2，writerStatus=3，error=The operation could not be completed [AVFoundationErrorDomain -11800]。
+- 根因：清晰度修复选了 2560x1440 格式并预先按 2560 建 writer，但 macOS 没有 inputPriority 预设，sessionPreset=.high 在 startRunning 时把 activeFormat 改回 1920x1080；writer 尺寸与帧尺寸不一致，append 第二帧即 failed。22:00 成功那次 writer 与实际同为 1920x1080，所以能录。
+- 修复：① 最后一次 applyChosenFormat(holdLock:true) 持有 lockForConfiguration 过 startRunning（Apple 文档：macOS 须在 startRunning 前锁定并持有，session 才不自动改格式），finishRecording 解锁；② writer 改为首帧按实际帧尺寸创建（makeWriter），选定/实际不一致时退回实际尺寸正常录，绝不再因尺寸对不上失败。RECORDING/DONE 新增 chosenWidth/chosenHeight 对账。
+- 验证：单测 29/29（新增回归）。Swift 未真机编译/实录，需打包后录 >63 秒核对 actualWidth 是否 2560、frames≈秒数×30、bytes>0、DJI 声音。
+
+## 2026-12-21 22:34 苹果录完停止后预览卡住 fps=0、显示不全
+- 真机证据：22:24-22:25 iPhone 录 44.7 秒成功（1920x1440/60fps、DJI 声音），22:26-22:27 录 5.7 秒成功；但界面实际帧率 0fps、预览冻住。日志多次 [原生helper退出] code=null（22:25:25/22:26:22/22:29:13），随后状态误报「iPhone 互联摄像头已断开」又自动重连。
+- 根因1：录制接管/恢复预览时旧 stream helper 被杀，其 exit 事件迟到；主进程无条件上报 native:exit，界面误判断开、清 fps 定时器，预览帧虽到也不显示。录制启动窗口内 nativeRecording 尚未置位，同样误判。
+- 根因2：格式选择按最大面积，iPhone 选到 1920x1440(4:3)，16:9 预览框里黑边显示不全；录后 stream 预览 .high 预设未把格式拉回 1080。
+- 修复：主进程 exit 只认当前进程（nativeProc!==proc 忽略）；界面加 nativeRecordStarting 守卫 + startNative 并发去重；录制格式优先 16:9 最大（USB 仍 2560x1440，iPhone 1920x1080）；stream 预览用 hd1920x1080 预设、JPEG 降 1280 宽。
+- 验证：单测 30/30，vite build PASS。未真机验证，需 Cmd+Q 后打包复测。USB 不清为定焦镜头（focusMode=[]），软件无法对焦。
