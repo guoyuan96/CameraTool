@@ -13,13 +13,20 @@ export function compareVersion(a, b) {
   return 0
 }
 export async function checkForUpdate(repo, current = APP_VERSION, fetchFn = fetch) {
-  const res = await fetchFn(`https://api.github.com/repos/guoyuan96/${repo}/releases/latest`, {
-    headers: { Accept: 'application/vnd.github+json' }
-  })
+  let res
+  try {
+    res = await fetchFn(`https://api.github.com/repos/guoyuan96/${repo}/releases/latest`, {
+      headers: { Accept: 'application/vnd.github+json' }
+    })
+  } catch (e) {
+    throw new Error(`检查更新失败：网络不可用或请求超时（${e?.message || e}）`)
+  }
   if (res.status === 404) return { status: 'no-release', current, latest: '', url: `https://github.com/guoyuan96/${repo}/releases`,
     message: `当前 v${current}；未找到公开版本（仓库私有或还没发 Release），无法确认有没有新版` }
   if (!res.ok) throw new Error(`检查更新失败：GitHub 返回 ${res.status}`)
-  const data = await res.json()
+  let data
+  try { data = await res.json() } catch { throw new Error('检查更新失败：GitHub 返回内容不是有效 JSON') }
+  if (!data || typeof data !== 'object') throw new Error('检查更新失败：GitHub 返回数据格式异常')
   const latest = String(data.tag_name || '').replace(/^v/i, '')
   if (!latest) throw new Error('检查更新失败：Release 没有版本号标签')
   const dmg = (data.assets || []).find(a => /\.dmg$/i.test(a.name || ''))

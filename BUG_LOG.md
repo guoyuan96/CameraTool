@@ -276,3 +276,14 @@
 - 根因2：格式选择按最大面积，iPhone 选到 1920x1440(4:3)，16:9 预览框里黑边显示不全；录后 stream 预览 .high 预设未把格式拉回 1080。
 - 修复：主进程 exit 只认当前进程（nativeProc!==proc 忽略）；界面加 nativeRecordStarting 守卫 + startNative 并发去重；录制格式优先 16:9 最大（USB 仍 2560x1440，iPhone 1920x1080）；stream 预览用 hd1920x1080 预设、JPEG 降 1280 宽。
 - 验证：单测 30/30，vite build PASS。未真机验证，需 Cmd+Q 后打包复测。USB 不清为定焦镜头（focusMode=[]），软件无法对焦。
+
+## 2026-12-22 全量代码扫描修复（#bug #内存泄漏 #错误提示 #优化）
+- 主进程原生 helper 进程健壮性：`ensureWatch` / `native:start` / `record:native-start` 补 `child.on('error')`（此前 spawn 失败走未捕获异常，且 `watchProc`/`nativeProc` 永久非空、`native:list` 白等 8 秒、录制永久报“已在录制中”）；`pickHelper` 探活超时改判不可用并 SIGKILL（不再误选卡死 helper），计时器清理并 unref；watch 退出/报错清空 `watchLatest`、`watchBuf` 上限 4MB；stream/record 帧缓冲上限 16MB 防畸形帧头无限增长。
+- 原生录制：10 秒启动超时真正 kill 进程、清 `nativeRecord` 与 `progressTimer`；停录 20 秒超时清 `progressTimer`；进度定时器在窗口销毁后自清；定时器 unref。
+- 录制恢复 `recording-stream.cjs`：`recover`/`discard`/`abort`/`listOrphans` 校验 id（防 `../` 越出恢复目录）；`recover` 对缺失/损坏 sidecar 返回 `{ok:false,error}` 而非抛异常，并拒绝仍在录制的 id；空录制孤儿同时删 0 字节 `.part.webm`。
+- 渲染层：`writeLog` 在旧主进程无 `debugLog` 时不再因 `undefined.then` 抛 TypeError 触发全局错误弹框；`startNativeRecord` 用 try/catch/finally 包住 `recordNativeStart`，异常/接口缺失时复位 `nativeRecordStarting` 并恢复预览（此前永久卡“正在启动原生录制”）；`onBeforeUnmount` 补清 `focusPointTimer`；首帧等待 `loadedmetadata` 超时后摘除监听，防监听泄漏。
+- 其他：`scan-lan` 连接失败 destroy socket；热更新轮询定时器 unref；`update-check` 网络失败/非 JSON/空数据返回中文友好提示而不是英文异常。
+- 验证：`node --check`、单测 30/30、`vite build` 通过；主进程改动需重新打包生效。
+
+## 更新日志
+- 2026-12-22 代码扫描修复：native helper spawn error/超时清理、录制恢复 id 校验与空孤儿清理、writeLog/startNativeRecord 异常兜底、卸载清理与友好错误提示。

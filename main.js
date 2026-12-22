@@ -69,7 +69,7 @@ function watchHot() {
   const check = () => { const v = sig(); if (!v || v === hotSig) return; hotSig = v; clearTimeout(hotTimer);
     hotTimer = setTimeout(() => { for (const w of BrowserWindow.getAllWindows()) if (!w.isDestroyed()) w.webContents.reload() }, 600) }
   try { fs.watch(path.dirname(extDist), check) } catch {}
-  setInterval(check, 2000)
+  setInterval(check, 2000).unref?.()
 }
 function preloadFile() {
   const ext = path.join(os2.homedir(), 'Desktop', 'CameraTool', 'preload.js')
@@ -251,7 +251,7 @@ ipcMain.handle('camera:scan-lan', async () => {
           const sock = net.connect({ host: ip, port, timeout: 350 })
           sock.once('connect', () => { sock.destroy(); resolve(true) })
           sock.once('timeout', () => { sock.destroy(); resolve(false) })
-          sock.once('error', () => resolve(false))
+          sock.once('error', () => { sock.destroy(); resolve(false) })
         })
         if (open) {
           if (!found.has(ip)) found.set(ip, [])
@@ -358,8 +358,14 @@ async function pickHelper() {
   for (const bin of helperCandidates()) {
     const alive = await new Promise(resolve => {
       let done = false
-      const finish = v => { if (!done) { done = true; resolve(v) } }
+      let killTimer = null
       let probe
+      const finish = v => {
+        if (done) return
+        done = true
+        if (killTimer) { clearTimeout(killTimer); killTimer = null }
+        resolve(v)
+      }
       try { probe = spawn(bin, ['list', '0']) } catch { return finish(false) }
       probe.stdout.on('data', () => {})
       probe.stderr.on('data', () => {})
@@ -368,7 +374,9 @@ async function pickHelper() {
         if (signal) { try { appendDebugLog(`${new Date().toLocaleString('zh-CN', { hour12: false })} [helper探活被杀] ${JSON.stringify({ bin, signal })}`) } catch {} }
         finish(!signal)
       })
-      setTimeout(() => { try { probe.kill() } catch {}; finish(true) }, 4000)
+      // 探活超时 = 二进制卡死，判为不可用并杀进程，不能误选后让后续 stream/record 永久无响应
+      killTimer = setTimeout(() => { if (done) return; try { probe.kill('SIGKILL') } catch {}; try { appendDebugLog(`${new Date().toLocaleString('zh-CN', { hour12: false })} [helper探活超时] ${JSON.stringify({ bin })}`) } catch {}; finish(false) }, 4000)
+      killTimer.unref?.()
     })
     if (alive) { goodHelperBin = bin; return bin }
   }
@@ -379,12 +387,24 @@ async function pickHelper() {
 // （debug 实测 connectedEvents=0）。watch 进程设备变化即输出一行 JSON 快照，
 // 这里缓存最新一行，native:list 直接返回，不再新起进程。
 let watchProc = null, watchBuf = '', watchLatest = null, watchWaiters = []
+function watchFail(msg) {
+  const fail = { ok: false, error: msg, devices: [] }
+  const waiters = watchWaiters; watchWaiters = []
+  waiters.forEach(w => w(fail))
+}
 function ensureWatch(bin) {
   if (watchProc) return
   watchBuf = ''; watchLatest = null
-  watchProc = spawn(bin, ['watch'])
-  watchProc.stdout.on('data', chunk => {
+  let proc
+  try { proc = spawn(bin, ['watch']) } catch (e) {
+    try { appendDebugLog(`${new Date().toLocaleString('zh-CN', { hour12: false })} [原生watch helper启动失败] ${String(e && e.message ? e.message : e)}`) } catch {}
+    watchFail(`watch helper 启动失败：${e && e.message ? e.message : e}`)
+    return
+  }
+  watchProc = proc
+  proc.stdout.on('data', chunk => {
     watchBuf += chunk
+    if (watchBuf.length > 4 * 1024 * 1024) watchBuf = '' // helper 异常狂输出且无换行：丢弃，防内存无限涨
     let nl
     while ((nl = watchBuf.indexOf('\n')) >= 0) {
       const line = watchBuf.slice(0, nl); watchBuf = watchBuf.slice(nl + 1)
@@ -394,13 +414,21 @@ function ensureWatch(bin) {
     }
   })
   let errText = ''
-  watchProc.stderr.on('data', d => { errText += d; try { appendDebugLog(`${new Date().toLocaleString('zh-CN', { hour12: false })} [原生watch helper] ${String(d).trim()}`) } catch {} })
-  watchProc.on('exit', (code, signal) => {
+  proc.stderr.on('data', d => { if (errText.length < 8192) errText += d; try { appendDebugLog(`${new Date().toLocaleString('zh-CN', { hour12: false })} [原生watch helper] ${String(d).trim()}`) } catch {} })
+  // spawn 失败（ENOENT/EACCES）走 error 事件而不是 exit：不监听会变成未捕获异常，
+  // 且 watchProc 永远非空、waiters 永远等不到结果
+  proc.on('error', e => {
+    if (watchProc !== proc) return
+    watchProc = null; watchLatest = null
+    const msg = `watch helper 启动失败：${e && e.message ? e.message : e}`
+    try { appendDebugLog(`${new Date().toLocaleString('zh-CN', { hour12: false })} [原生watch helper错误] ${msg}`) } catch {}
+    watchFail(msg)
+  })
+  proc.on('exit', (code, signal) => {
+    if (watchProc !== proc) return
     try { appendDebugLog(`${new Date().toLocaleString('zh-CN', { hour12: false })} [原生watch helper退出] code=${code} signal=${signal || ''} ${errText.trim()}`) } catch {}
-    watchProc = null
-    const fail = { ok: false, error: `watch helper 退出 ${signal ? '信号 ' + signal : 'code=' + code} ${errText.trim()}`, devices: [] }
-    const waiters = watchWaiters; watchWaiters = []
-    waiters.forEach(w => w(fail))
+    watchProc = null; watchLatest = null; watchBuf = ''
+    watchFail(`watch helper 退出 ${signal ? '信号 ' + signal : 'code=' + code} ${errText.trim()}`)
   })
 }
 ipcMain.handle('native:list', async () => {
@@ -437,9 +465,18 @@ ipcMain.handle('native:start', (e, uniqueID) => {
       nativeBuf = nativeBuf.slice(nl + 1 + len)
       if (!wc.isDestroyed()) wc.send('native:frame', { w: Number(m[2]), h: Number(m[3]), data: 'data:image/jpeg;base64,' + jpeg.toString('base64') })
     }
+    // 畸形/截断帧头导致缓冲区只涨不消费时兜底丢弃，避免主进程内存无限增长
+    if (nativeBuf.length > 16 * 1024 * 1024) nativeBuf = Buffer.alloc(0)
   })
   let errText = ''
-  proc.stderr.on('data', d => { errText += d; try { appendDebugLog(`${new Date().toLocaleString('zh-CN', { hour12: false })} [原生stream helper] ${String(d).trim()}`) } catch {} if (!wc.isDestroyed()) wc.send('native:log', String(d).trim()) })
+  proc.stderr.on('data', d => { if (errText.length < 8192) errText += d; try { appendDebugLog(`${new Date().toLocaleString('zh-CN', { hour12: false })} [原生stream helper] ${String(d).trim()}`) } catch {} if (!wc.isDestroyed()) wc.send('native:log', String(d).trim()) })
+  // spawn 失败（helper 被删/无执行权限）走 error 而非 exit：必须清理 state 并通知界面，否则预览/录制永久卡住
+  proc.on('error', e => {
+    if (nativeProc === proc) nativeProc = null
+    const msg = `stream helper 启动失败：${e && e.message ? e.message : e}`
+    try { appendDebugLog(`${new Date().toLocaleString('zh-CN', { hour12: false })} [原生stream helper错误] ${msg}`) } catch {}
+    if (!wc.isDestroyed()) wc.send('native:exit', { code: -1, error: msg })
+  })
   // 只认当前进程的退出：重启预览/录制接管时旧 helper 被杀的 exit 迟到，
   // 若无条件上报，界面会误判断开、清 fps 定时器，预览冻住 fps=0（真机 22:25/22:29 实测）
   proc.on('exit', code => { if (nativeProc !== proc) return; nativeProc = null; if (!wc.isDestroyed()) wc.send('native:exit', { code, error: errText.trim() }) })
@@ -477,6 +514,21 @@ ipcMain.handle('record:native-start', async (e, payload) => {
   const rec = { proc, file, startedAt: Date.now(), buf: Buffer.alloc(0), errBuf: '', info: null, done: null, error: '', lastLines: [], progressTimer: null, startResolve: null, stopResolve: null }
   nativeRecord = rec
   const logRec = (tag, detail) => { try { appendDebugLog(`${new Date().toLocaleString('zh-CN', { hour12: false })} [${tag}] ${JSON.stringify(detail)}`) } catch {} }
+  proc.on('error', e => {
+    const msg = `录制 helper 启动失败：${e && e.message ? e.message : e}`
+    rec.error = rec.error || msg
+    logRec('原生录制helper错误', { error: msg })
+    if (rec.progressTimer) { clearInterval(rec.progressTimer); rec.progressTimer = null }
+    if (nativeRecord === rec) nativeRecord = null
+    if (rec.startResolve) { rec.startResolve({ ok: false, error: rec.error }); rec.startResolve = null }
+    if (rec.stopResolve) {
+      let bytes = 0; try { bytes = fs.statSync(file).size } catch {}
+      rec.stopResolve({ ok: false, file: bytes > 0 ? file : '', bytes, seconds: Math.round((Date.now() - rec.startedAt) / 1000), error: rec.error })
+      rec.stopResolve = null
+    } else if (!wc.isDestroyed()) {
+      wc.send('record:native-error', { error: rec.error, file })
+    }
+  })
   proc.stdout.on('data', chunk => {
     rec.buf = Buffer.concat([rec.buf, chunk])
     for (;;) {
@@ -489,6 +541,7 @@ ipcMain.handle('record:native-start', async (e, payload) => {
       rec.buf = rec.buf.slice(nl + 1 + len)
       if (!wc.isDestroyed()) wc.send('native:frame', { w: Number(m[2]), h: Number(m[3]), data: 'data:image/jpeg;base64,' + jpeg.toString('base64') })
     }
+    if (rec.buf.length > 16 * 1024 * 1024) rec.buf = Buffer.alloc(0)
   })
   proc.stderr.on('data', d => {
     rec.errBuf += d
@@ -545,19 +598,24 @@ ipcMain.handle('record:native-start', async (e, payload) => {
     }
   })
   rec.progressTimer = setInterval(() => {
-    if (wc.isDestroyed()) return
+    if (wc.isDestroyed()) { clearInterval(rec.progressTimer); rec.progressTimer = null; return }
     let bytes = 0; try { bytes = fs.statSync(file).size } catch {}
     wc.send('record:native-progress', { bytes, freeBytes: diskFree(), seconds: Math.floor((Date.now() - rec.startedAt) / 1000) })
   }, 1000)
+  rec.progressTimer.unref?.()
   return new Promise(resolve => {
     rec.startResolve = resolve
-    setTimeout(() => {
-      if (rec.startResolve) {
-        rec.startResolve = null
-        try { proc.stdin.write('STOP\n') } catch {}
-        resolve({ ok: false, error: '原生录制启动超时（10 秒没收到 RECORDING），已停止' })
-      }
+    const startTimer = setTimeout(() => {
+      if (!rec.startResolve) return
+      rec.startResolve = null
+      try { proc.stdin.write('STOP\n') } catch {}
+      // 超时后必须真正结束本次录制会话并释放 nativeRecord，否则之后每次点录制都报“已在录制中”
+      if (nativeRecord === rec) nativeRecord = null
+      if (rec.progressTimer) { clearInterval(rec.progressTimer); rec.progressTimer = null }
+      try { proc.kill() } catch {}
+      resolve({ ok: false, error: '原生录制启动超时（10 秒没收到 RECORDING），已停止' })
     }, 10000)
+    startTimer.unref?.()
   })
 })
 ipcMain.handle('record:native-stop', async () => {
@@ -569,6 +627,7 @@ ipcMain.handle('record:native-stop', async () => {
     setTimeout(() => {
       if (rec.stopResolve) {
         rec.stopResolve = null
+        if (rec.progressTimer) { clearInterval(rec.progressTimer); rec.progressTimer = null }
         try { rec.proc.kill() } catch {}
         let bytes = 0; try { bytes = fs.statSync(rec.file).size } catch {}
         resolve({ ok: bytes > 0, file: rec.file, bytes, seconds: Math.round((Date.now() - rec.startedAt) / 1000), error: bytes > 0 ? '' : '停录超时且文件为空' })

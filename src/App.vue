@@ -168,7 +168,14 @@ function writeLog(tag, detail) {
   if (key === lastLogKey && now - lastLogAt < 10000) return // 同一错误连发（如每秒轮询）10 秒内只记一次
   lastLogKey = key; lastLogAt = now
   const line = `${new Date().toLocaleString('zh-CN', { hour12: false })} [${tag}] ` + scrubLog(body)
-  window.api?.debugLog?.(line).then(r => {
+  // 旧主进程没有 debugLog 时可选链返回 undefined，直接 .then 会抛 TypeError 触发全局错误弹框
+  let pending
+  try { pending = window.api?.debugLog?.(line) } catch { return }
+  if (!pending || typeof pending.then !== 'function') {
+    logSize.value += new TextEncoder().encode(line).length + 1
+    return
+  }
+  pending.then(r => {
     if (r?.file) logFile.value = r.file
     if (typeof r?.size === 'number') logSize.value = r.size
     else logSize.value += new TextEncoder().encode(line).length + 1 // 旧主进程不回大小：按本次追加的字节数累加
@@ -479,9 +486,13 @@ async function adoptStream(newStream, device) {
     await videoEl.value.play().catch(() => {})
     if (!videoEl.value.videoWidth) { // 请求到了流但画面还没出来：等首帧再播一次，不假报预览中无画面
       await new Promise(r => {
-        const done = () => r()
-        videoEl.value.addEventListener('loadedmetadata', done, { once: true })
-        setTimeout(done, 1500)
+        const v = videoEl.value
+        if (!v) { r(); return }
+        let settled = false
+        let timer = null
+        const done = () => { if (settled) return; settled = true; if (timer) clearTimeout(timer); v.removeEventListener('loadedmetadata', done); r() }
+        v.addEventListener('loadedmetadata', done, { once: true })
+        timer = setTimeout(done, 1500) // 超时同时摘掉监听，避免挂在下一次 loadedmetadata 上泄漏
       })
       await videoEl.value.play().catch(() => {})
     }
@@ -1400,9 +1411,18 @@ async function startNativeRecord() {
   nativeFrameCount = 0
   fpsTimer = setInterval(() => { measuredFps.value = nativeFrameCount; nativeFrameCount = 0 }, 1000)
   status.value = '正在启动原生录制…'
-  const r = await window.api.recordNativeStart({ cameraLabel, cameraUniqueID, micLabel: mic.label || '-' })
-  nativeRecordStarting = false
+  let r
+  try {
+    if (typeof window.api?.recordNativeStart !== 'function') r = { ok: false, error: '当前主进程不支持原生录制，请重启 App' }
+    else r = await window.api.recordNativeStart({ cameraLabel, cameraUniqueID, micLabel: mic.label || '-' })
+  } catch (e) {
+    // IPC 抛错/被拒：必须复位 starting 标志并恢复预览，否则界面永久卡在“正在启动原生录制”
+    r = { ok: false, error: String(e?.message || e) }
+  } finally {
+    nativeRecordStarting = false
+  }
   if (!r?.ok) {
+    if (fpsTimer) { clearInterval(fpsTimer); fpsTimer = null }
     writeLog('原生录制启动失败', r || {})
     const restoreMsg = await restorePreviewAfterNativeRecord()
     error.value = `开始录制失败：${r?.error || '原生录制未响应'}`
@@ -1830,6 +1850,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   if (cameraTimer) { clearInterval(cameraTimer); cameraTimer = null }
   if (recordTimer) { clearInterval(recordTimer); recordTimer = null }
+  if (focusPointTimer) { clearTimeout(focusPointTimer); focusPointTimer = null }
   document.removeEventListener('fullscreenchange', onFullscreenChange)
   navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange)
   stopAppleWatch()
